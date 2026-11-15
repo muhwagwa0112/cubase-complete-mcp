@@ -1,0 +1,435 @@
+{
+  "artifact_kind": "proposed_plan_example_not_a_current_tool_request",
+  "spec_revision": 2,
+  "executable_as_provided": false,
+  "reason": "Concrete installed profiles, source versions, template identity, host capabilities, output plan and authorization must be resolved by PlanRun. Placeholder strings are not runtime evidence.",
+  "contract_names": "Design names; map to the existing controller primitives specified in the main document. Do not add a generic arbitrary-action executor.",
+  "input_placeholders": {
+    "workspace_attachment": "session-bound public attachment, no raw resume capability",
+    "template_identity": "actual path, file identity and hash supplied by the user/environment",
+    "source_document_version": "existing managed DocumentVersion fixed by revision and hash",
+    "source_document_revision": "same source revision, not latest-at-execution",
+    "new_project_path": "authorized unique working copy path",
+    "installed_instrument_profile_revision": "observed plugin UID, real preset identity and samples requirements",
+    "performance_profile_revision": "chosen expression and timing constraints",
+    "routing_profile_revision": "observed destination instance, MIDI group/channel and output bus",
+    "mix_profile_revision": "bounded parameter edits on discovered target/object/tag identities",
+    "frozen_export_plan": "source, project, output bus, exact range, settings, tail, stage and destination",
+    "delivery_profile_revision": "explicit technical targets; unsupported LUFS/true-peak targets block execution",
+    "approved_generation_output_path": "fresh destination inside the approved naming policy"
+  },
+  "execution_policy": {
+    "required_capability_unavailable": "plan_executable_false",
+    "continue_on_disconnect": false,
+    "host_mutations": "sequential",
+    "same_logical_attempt": "same_operation_id",
+    "outcome_unknown": "read_only_reconciliation_then_durable_transition_if_proven",
+    "arbitrary_existing_file_atomic_overwrite": "unsupported",
+    "automatic_deletion_or_undo": false
+  },
+  "steps": [
+    {
+      "step_id": "prepare_project",
+      "primitive": "PrepareProjectCopy",
+      "effect_kinds": [
+        "host_mutation",
+        "file_publish"
+      ],
+      "inputs": {
+        "template": {
+          "input": "template_identity"
+        },
+        "destination": {
+          "input": "new_project_path"
+        },
+        "overwrite": false
+      },
+      "outputs": {
+        "project": "ProjectIdentity"
+      },
+      "required_capabilities": [
+        "project_template_copy_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "prepare_score",
+      "primitive": "CommitScoreVersion",
+      "effect_kinds": [
+        "document_commit"
+      ],
+      "inputs": {
+        "source": {
+          "input": "source_document_version"
+        },
+        "performance_profile": {
+          "input": "performance_profile_revision"
+        },
+        "expected_revision": {
+          "input": "source_document_revision"
+        }
+      },
+      "outputs": {
+        "document": "DocumentVersion"
+      },
+      "required_capabilities": [
+        "workspace_v1",
+        "score_edit_v2"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "prepare_instrument",
+      "primitive": "PrepareInstrument",
+      "effect_kinds": [
+        "host_mutation"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "profile": {
+          "input": "installed_instrument_profile_revision"
+        }
+      },
+      "outputs": {
+        "instrument": "InstrumentInstance"
+      },
+      "required_capabilities": [
+        "instrument_profile_v1",
+        "track_selection_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "import_midi",
+      "primitive": "ImportManagedMidi",
+      "effect_kinds": [
+        "host_mutation"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "source": {
+          "producer_step_id": "prepare_score",
+          "output_name": "document",
+          "kind": "DocumentVersion",
+          "required_evidence": "postconditions_verified"
+        },
+        "placement": {
+          "source_origin_tick": 0,
+          "source_ppq": 960,
+          "host_origin_quarters": {
+            "numerator": "32",
+            "denominator": "1"
+          },
+          "export_origin_quarters": {
+            "numerator": "0",
+            "denominator": "1"
+          }
+        },
+        "tempo_policy": "preserve_project",
+        "new_tracks": true
+      },
+      "outputs": {
+        "tracks": "ImportedTrackSet"
+      },
+      "required_capabilities": [
+        "controlled_midi_import_v2",
+        "project_map_observation_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation",
+      "note": "4/4 project bar 9 placement is illustrative. Source time zero starts at project quarter 32. Import identity alone is not content verification."
+    },
+    {
+      "step_id": "capture_midi_evidence",
+      "primitive": "ExportOwnedMidiEvidence",
+      "effect_kinds": [
+        "host_mutation",
+        "file_publish"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "owned_import": {
+          "producer_step_id": "import_midi",
+          "output_name": "tracks",
+          "kind": "ImportedTrackSet",
+          "required_evidence": "identity_observed"
+        },
+        "source": {
+          "producer_step_id": "prepare_score",
+          "output_name": "document",
+          "kind": "DocumentVersion",
+          "required_evidence": "postconditions_verified"
+        },
+        "profile": "raw_events",
+        "destination_policy": "unique_staging_no_overwrite"
+      },
+      "outputs": {
+        "evidence": "MidiEvidence"
+      },
+      "required_capabilities": [
+        "midi_evidence_export_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation",
+      "note": "Allowed only after AppliedUnverified(identity_observed) is durable; never directly after OutcomeUnknown."
+    },
+    {
+      "step_id": "compare_midi",
+      "primitive": "CompareProjectRoundtrip",
+      "effect_kinds": [
+        "file_read"
+      ],
+      "inputs": {
+        "source": {
+          "producer_step_id": "prepare_score",
+          "output_name": "document",
+          "kind": "DocumentVersion",
+          "required_evidence": "postconditions_verified"
+        },
+        "import": {
+          "producer_step_id": "import_midi",
+          "output_name": "tracks",
+          "kind": "ImportedTrackSet",
+          "required_evidence": "identity_observed"
+        },
+        "evidence": {
+          "producer_step_id": "capture_midi_evidence",
+          "output_name": "evidence",
+          "kind": "MidiEvidence",
+          "required_evidence": "postconditions_verified"
+        },
+        "track_bindings": "derive_from_unique_source_tags_and_evidence_receipt",
+        "placement": "same_frozen_placement_as_import_midi",
+        "expected_maps": "observed_preimport_project_maps",
+        "scope": "frozen_planned_project_range",
+        "export_tick_tolerance": 0
+      },
+      "outputs": {
+        "verified_tracks": "VerifiedTrackSet"
+      },
+      "required_capabilities": [
+        "midi_compare_v2"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "route_midi",
+      "primitive": "RouteManagedMidi",
+      "effect_kinds": [
+        "host_mutation"
+      ],
+      "inputs": {
+        "tracks": {
+          "producer_step_id": "compare_midi",
+          "output_name": "verified_tracks",
+          "kind": "VerifiedTrackSet",
+          "required_evidence": "content_verified"
+        },
+        "instrument": {
+          "producer_step_id": "prepare_instrument",
+          "output_name": "instrument",
+          "kind": "InstrumentInstance",
+          "required_evidence": "postconditions_verified"
+        },
+        "route_profile": {
+          "input": "routing_profile_revision"
+        }
+      },
+      "outputs": {
+        "routing": "RoutingReceipt"
+      },
+      "required_capabilities": [
+        "midi_output_routing_v1",
+        "track_selection_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "apply_mix",
+      "primitive": "ApplyVerifiedParameterPatch",
+      "effect_kinds": [
+        "host_mutation"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "routing": {
+          "producer_step_id": "route_midi",
+          "output_name": "routing",
+          "kind": "RoutingReceipt",
+          "required_evidence": "postconditions_verified"
+        },
+        "profile": {
+          "input": "mix_profile_revision"
+        }
+      },
+      "outputs": {
+        "parameters": "ParameterReceipt"
+      },
+      "required_capabilities": [
+        "direct_target_readback_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "render_audio",
+      "primitive": "RenderToStaging",
+      "effect_kinds": [
+        "host_mutation",
+        "file_publish"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "source": {
+          "producer_step_id": "prepare_score",
+          "output_name": "document",
+          "kind": "DocumentVersion",
+          "required_evidence": "postconditions_verified"
+        },
+        "routing": {
+          "producer_step_id": "route_midi",
+          "output_name": "routing",
+          "kind": "RoutingReceipt",
+          "required_evidence": "postconditions_verified"
+        },
+        "parameters": {
+          "producer_step_id": "apply_mix",
+          "output_name": "parameters",
+          "kind": "ParameterReceipt",
+          "required_evidence": "postconditions_verified"
+        },
+        "export_plan": {
+          "input": "frozen_export_plan"
+        }
+      },
+      "outputs": {
+        "audio": "RenderArtifact"
+      },
+      "required_capabilities": [
+        "controlled_audio_export_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "analyze_audio",
+      "primitive": "AnalyzeRenderedAudio",
+      "effect_kinds": [
+        "file_read"
+      ],
+      "inputs": {
+        "audio": {
+          "producer_step_id": "render_audio",
+          "output_name": "audio",
+          "kind": "RenderArtifact",
+          "required_evidence": "postconditions_verified"
+        },
+        "delivery_profile": {
+          "input": "delivery_profile_revision"
+        }
+      },
+      "outputs": {
+        "analysis": "AudioAnalysis"
+      },
+      "required_capabilities": [
+        "pcm_signal_analysis_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation",
+      "note": "Audio evidence is technical. A non-silent master does not prove each instrument sounds or that the music is good."
+    },
+    {
+      "step_id": "save_project",
+      "primitive": "SaveOwnedProject",
+      "effect_kinds": [
+        "host_mutation",
+        "file_publish"
+      ],
+      "inputs": {
+        "project": {
+          "producer_step_id": "prepare_project",
+          "output_name": "project",
+          "kind": "ProjectIdentity",
+          "required_evidence": "postconditions_verified"
+        },
+        "verified_audio": {
+          "producer_step_id": "analyze_audio",
+          "output_name": "analysis",
+          "kind": "AudioAnalysis",
+          "required_evidence": "postconditions_verified"
+        }
+      },
+      "outputs": {
+        "saved_project": "SavedProject"
+      },
+      "required_capabilities": [
+        "project_save_observation_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    },
+    {
+      "step_id": "publish_audio",
+      "primitive": "PublishNewGeneration",
+      "effect_kinds": [
+        "file_publish"
+      ],
+      "inputs": {
+        "audio": {
+          "producer_step_id": "render_audio",
+          "output_name": "audio",
+          "kind": "RenderArtifact",
+          "required_evidence": "postconditions_verified"
+        },
+        "analysis": {
+          "producer_step_id": "analyze_audio",
+          "output_name": "analysis",
+          "kind": "AudioAnalysis",
+          "required_evidence": "postconditions_verified"
+        },
+        "project": {
+          "producer_step_id": "save_project",
+          "output_name": "saved_project",
+          "kind": "SavedProject",
+          "required_evidence": "postconditions_verified"
+        },
+        "destination": {
+          "input": "approved_generation_output_path"
+        },
+        "overwrite": false
+      },
+      "outputs": {
+        "published": "PublishedArtifact"
+      },
+      "required_capabilities": [
+        "no_overwrite_publish_v1"
+      ],
+      "operation_id_policy": "persist_once_per_job_step_generation"
+    }
+  ],
+  "musical_quality": {
+    "technical_pass_is_perceptual_pass": false,
+    "listening_evidence": "pending_real_render_and_audio_capable_reviewer",
+    "feedback_contract": "source revision + range + concrete problem + evidence + proposed patch + confidence",
+    "repair_policy": "Only a concrete accepted patch creates a new revision and bounded follow-up run. No unbounded regeneration or automatic new-id retry."
+  }
+}

@@ -1,0 +1,224 @@
+// Cubase composition implementation contracts — DESIGN ONLY, revision 2.
+// This file is not production code and has not been compiled.
+// Existing domain types retain their repository definitions; new names below are proposals.
+// Canonical behavior: docs/CUBASE_AUTOMATION_IMPLEMENTATION_SPEC.md.
+// Do not paste this file wholesale into a project or treat an interface as a working adapter.
+
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace CubaseCompleteMcp.ProposedContracts;
+
+// W01/W02: score ownership, exact time and original wire ordering.
+public enum MidiTimeReference { Document, Part }
+public enum PerformanceGroupPolicy { WholeGroup, SelectedOnly }
+public enum WireOrderProvenance { Imported, Explicit, Generated, LegacyInferred }
+
+public readonly record struct EventOwner(string TrackId, string? PartId);
+public sealed record EventLocation(
+    EventOwner Owner, string EventId, long StoredTick, long DocumentTick,
+    long DurationTicks, long OwnerLengthTicks, string? PerformanceGroupId);
+public sealed record GroupTimingAdjustment(
+    string GroupId, long RequestedDelta, long AppliedDelta,
+    IReadOnlyList<string> AffectedEventIds);
+public sealed record WireOrderInfo(
+    long StartSequence, long? NoteOffSequence, WireOrderProvenance Provenance);
+
+// Group timing uses one delta from the intersection of all member intervals.
+// minDelta = max(-StoredTick), maxDelta = min(OwnerLength - Duration - StoredTick).
+// No independent per-note clamp. Partial selection fails unless SelectedOnly is explicit.
+// Imported message relative order is preserved; new insertion constraints cannot reorder it.
+
+// W03/W08/W09: exact rational musical time. Denominator > 0; reduce before storage.
+// BigInteger is BCL, not a new dependency. JSON numerator/denominator are decimal strings.
+// Validate external tick/PPQ limits before arithmetic; do not round intermediary values.
+public readonly record struct RationalQuarters(BigInteger Numerator, BigInteger Denominator);
+public sealed record ImportPlacement(
+    long SourceOriginTick, int SourcePpq,
+    RationalQuarters HostOriginQuarters, RationalQuarters ExportOriginQuarters);
+public sealed record ComparisonScope(
+    RationalQuarters ProjectStart, RationalQuarters ProjectEnd,
+    IReadOnlyList<string> Dimensions);
+public enum TempoPolicy { PreserveProject, ApplyDocument }
+public sealed record TrackComparisonBinding(string SourceTrackId, int ExportedTrackIndex);
+public sealed record DocumentVersion(
+    string WorkspaceId, string DocumentId, long Revision, string ContentSha256);
+public sealed record MapExpectation(
+    TempoPolicy Policy, string EffectiveMapArtifactId, string EffectiveMapSha256,
+    ComparisonScope Scope);
+public enum ComparisonValue { Equal, Different, Unknown }
+public sealed record MidiComparisonRequest(
+    DocumentVersion Source, string MidiEvidenceArtifactId,
+    IReadOnlyList<TrackComparisonBinding> Tracks, ImportPlacement Placement,
+    ComparisonScope Scope, MapExpectation ExpectedMaps, long ExportTickTolerance);
+public sealed record MidiComparisonResult(
+    ComparisonValue EventContent, ComparisonValue TrackAssignment,
+    ComparisonValue TempoMap, ComparisonValue MeterMap, ComparisonValue KeyMap,
+    ComparisonValue MessageOrder, ComparisonValue ExactTiming,
+    bool? WithinDeclaredTimingTolerance, IReadOnlyList<string> IgnoredFields,
+    string DifferencesArtifactId);
+
+// Expected exported position in quarters:
+// HostOrigin + (sourceTick - SourceOriginTick)/SourcePpq - ExportOrigin.
+// Compare against exportTick/exportPpq. Duration has no origin term.
+// PreserveProject uses observed project maps; ApplyDocument needs a working map adapter.
+// Content verification also requires W09 causal export evidence, not file equality alone.
+
+// W06/W07: document + receipt commit atomically under one document lock.
+public sealed record WorkspaceAttachment(
+    string WorkspaceId, string AttachmentHandle, DateTimeOffset ExpiresAt,
+    bool RestartResumeAvailable); // Public: never contains resume capability.
+public sealed record DocumentMutationRequest(
+    string OperationId, string CanonicalArgumentsSha256, long? ExpectedRevision,
+    string Action, string ValidatedPatchArtifactId);
+public sealed record DocumentMutationReceipt(
+    string OperationId, string CanonicalArgumentsSha256, DocumentVersion Before,
+    DocumentVersion After, IReadOnlyList<string> CreatedIds,
+    IReadOnlyList<string> ChangedIds, string ResultArtifactId);
+
+// Workspace/job operations require ExpectedRevision. A legacy omitted revision is
+// resolved only inside the same store lock. Replay is checked BEFORE revision comparison.
+// CanonicalArgumentsSha256 is computed/verified by the broker, not trusted from the caller.
+// The mutation callback is pure with respect to Cubase and external files.
+// Internal shape: Update(attachment, documentId, request, mutateDocument).
+// Flush the document+receipt envelope and atomically publish the manifest once.
+
+// Dedicated private transport boundary. Do not use record ToString or generic MCP JSON.
+internal sealed class PrivateWorkspaceHandshake
+{
+    internal required string WorkspaceId { get; init; }
+    internal required byte[] ResumeCapability { get; init; }
+    internal required WorkspaceAttachment PublicAttachment { get; init; }
+    public override string ToString() => nameof(PrivateWorkspaceHandshake);
+}
+internal interface IPrivateWorkspaceCredentialStore
+{
+    Task SaveAsync(string TrustedRegistrationProfileId, string WorkspaceId,
+        ReadOnlyMemory<byte> Capability, CancellationToken CancellationToken);
+    Task<ReadOnlyMemory<byte>?> LoadAsync(string TrustedRegistrationProfileId,
+        string WorkspaceId, CancellationToken CancellationToken);
+}
+// BrokerClient.CreateWorkspaceAsync/AttachWorkspaceAsync consume the private response
+// internally and expose ONLY WorkspaceAttachment to CubaseTools.
+// create_workspace without persistent client_profile_id => CLIENT_PROFILE_REQUIRED,
+// no workspace creation. Legacy session documents continue to work.
+// Profile-less memory attachment: only an explicitly granted existing workspace,
+// same server process reconnect; no restart recovery or scan of other namespaces.
+// A profile ID is not authentication. Attach always verifies the capability hash.
+// Workspace grant does not grant permission to execute a different owner's job.
+
+// W04/W05: bound traversal and immutable enumeration membership.
+public sealed record RuntimeScope(
+    string SessionId, string BrokerEpoch, string DriverEpoch, string ProjectEpoch);
+public sealed record BoundTargetIdentity(
+    RuntimeScope Scope, string TargetHandle, string ObservedIdentityDigest);
+public sealed record EnumerationMember(
+    string MemberKind, string MemberId, string? UniqueId, string? ParameterTag);
+public sealed record EnumerationSnapshot(
+    string SnapshotId, BoundTargetIdentity Target, string ObjectUniqueId,
+    string? PluginInstanceIdentity, string EnumerationKind,
+    IReadOnlyList<EnumerationMember> Members, DateTimeOffset ExpiresAt);
+public sealed record EnumerationPage(
+    string SnapshotId, string ValuesArtifactId, string? NextCursor);
+// Cursor is opaque and bound to owner/session/epochs/object/plugin/snapshot/index.
+// Values may change across pages without staling membership. Identity replacement
+// or deletion of required members => CURSOR_STALE. No assumed native topology epoch.
+// RuntimeScope and target handles are transient: re-observe/rebind after restart.
+
+// W10: capability support is separate from operation outcome and pause reason.
+public enum CapabilityState { Available, RequiresSetup, Unsupported }
+public enum StageState
+{
+    Planned, PreparedNotSent, Dispatching, AppliedUnverified, Verified,
+    FailedNotApplied, PartiallyApplied, OutcomeUnknown, CancelRequestedAfterDispatch
+}
+public enum PauseReason
+{
+    None, PluginLoadPending, MissingSamples, LicenseDialog,
+    OptionsUnobservable, WaitingEnvironment, RebindRequired
+}
+public enum EvidenceLevel { NotObserved, IdentityObserved, ContentVerified, PostconditionsVerified }
+public sealed record CapabilityRequirement(string Capability, bool Required);
+public sealed record CapabilityObservation(
+    string Capability, CapabilityState State, string ProfileRevision, string Reason);
+public sealed record SelectionProfile(
+    string Id, string Revision, int MaximumNavigationSteps, bool AllowObservedUiSelection);
+public sealed record SelectionReceipt(
+    BoundTargetIdentity Expected, BoundTargetIdentity Observed,
+    string SelectionMethod, bool MutationSent);
+public interface ITrackSelectionAdapter
+{
+    Task<SelectionReceipt> EnsureSelectedTrackAsync(
+        BoundTargetIdentity Expected, SelectionProfile Profile, CancellationToken CancellationToken);
+}
+public sealed record DialogObservation(
+    string Kind, string OwnerIdentity, string EvidenceArtifactId);
+public sealed record AdapterResult(
+    string OperationId, StageState Stage, EvidenceLevel Evidence,
+    PauseReason Pause, DialogObservation? Dialog, string NextAllowedAction,
+    IReadOnlyList<string> ReceiptArtifactIds);
+// Fresh selection first, driver identity verification second, route-menu mutation last.
+// Pending load observes only; resume keeps the same operation ID, fresh UI observation,
+// no automatic resend of a possibly applied preset/import/export.
+
+// W11: closed, typed result references. Names are proposed schema names, not new tools.
+public enum OutputKind
+{
+    ProjectIdentity, DocumentVersion, InstrumentInstance, ImportedTrackSet,
+    MidiEvidence, VerifiedTrackSet, RoutingReceipt, ParameterReceipt, RenderArtifact,
+    AudioAnalysis, SavedProject, PublishedArtifact
+}
+public sealed record OutputReference(
+    string ProducerStepId, string OutputName, OutputKind Kind,
+    EvidenceLevel RequiredEvidence);
+public enum EffectKind { DocumentCommit, HostMutation, HostRead, FileRead, FilePublish }
+public sealed record StepRecord(
+    string JobId, string StepId, int Generation, string OperationId,
+    string CanonicalInputSha256, StageState State, EvidenceLevel Evidence,
+    PauseReason Pause, IReadOnlyList<string> ResultArtifactIds);
+public sealed record RunAuthorizationReceipt(
+    string JobId, string PlanSha256, DocumentVersion Source,
+    string TrustedRegistrationOwner, IReadOnlyList<OutputReference> AllowedProducerBindings,
+    string TargetScopeArtifactId, string OutputPolicyArtifactId,
+    bool ContinueOnDisconnect, string OriginalRiskClassification,
+    DateTimeOffset AcceptedAt, string? RevocationId);
+// Persist authorization before first effect. Consume existing confirmation once if needed.
+// Same-owner, same-plan finite-job resume checks this receipt, not an expired confirmation.
+// Do not silently broaden target/plugin/path/scope on recovery.
+// Dispatching after a crash => unknown until evidence establishes another state.
+// Unknown -> read-only reconciliation only. A causal owned identity observation may
+// durably transition to AppliedUnverified, after which the planned evidence export
+// is allowed. A name match or stopped transport alone cannot authorize this transition.
+// Host mutations stay sequential even inside AsyncLocal reentrant leases.
+
+// W12/W13: explicit export plan, observable output, no-overwrite final publication.
+public sealed record ExportPlan(
+    string ProfileId, string ProfileRevision, DocumentVersion Source,
+    BoundTargetIdentity OutputBus, ComparisonScope MusicalRange,
+    string LocatorEvidenceArtifactId, string TempoMapSha256,
+    int SampleRate, int BitsPerSample, int ChannelCount, string Encoding,
+    decimal TailSeconds, string StagingPath, string FinalPath, bool Overwrite);
+public sealed record RenderArtifact(
+    string ArtifactId, string OperationId, string Path, string Sha256,
+    long FrameCount, int SampleRate, int Channels, string Mime,
+    string ExportPlanSha256, EvidenceLevel Evidence);
+public sealed record AudioChannelMetrics(
+    double SamplePeak, double Rms, double DcOffset, long NonfiniteCount,
+    long FullScaleSampleCount, string SilenceRegionsArtifactId);
+public sealed record AudioAnalysisReceipt(
+    string RenderArtifactId, string RenderSha256, string AlgorithmVersion,
+    IReadOnlyList<AudioChannelMetrics> Channels,
+    double? IntegratedLufs, double? TruePeakDbtp,
+    IReadOnlyList<string> UnsupportedMetrics, string DeliveryProfileRevision);
+public sealed record QualityFeedback(
+    DocumentVersion Source, ComparisonScope Region, string Problem,
+    IReadOnlyList<string> EvidenceArtifacts, string ProposedPatchArtifactId,
+    double Confidence, bool PerceptualEvaluationAvailable);
+// Strict job backend: generation-specific new path, same-volume File.Move(..., false).
+// Arbitrary existing-file atomic conditional overwrite is UNSUPPORTED in this plan.
+// Explicit overwrite requirement => non-executable plan; preserve verified stage.
+// Sample peak != true peak; RMS != LUFS; missing metrics are null + unsupported.
+// Actual sound and musical quality require real rendered artifacts and listening evidence.

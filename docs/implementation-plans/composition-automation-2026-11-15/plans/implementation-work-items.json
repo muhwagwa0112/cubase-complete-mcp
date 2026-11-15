@@ -1,0 +1,471 @@
+{
+  "artifact_kind": "implementation_plan_not_implemented_code",
+  "repository": "muhwagwa0112/cubase-complete-mcp",
+  "base_commit": "f3f88b003767df6eb056221d9731ff4870a0db22",
+  "date_kst": "2026-11-15",
+  "spec_revision": 2,
+  "production_changes_applied": false,
+  "tests_executed": false,
+  "push_authorized": true,
+  "max_unrequested_validation_level": "L3",
+  "full_suite_ci_e2e_automatic": false,
+  "new_dependency_assumptions": [],
+  "tasks": [
+    {
+      "id": "W01",
+      "title": "파트 포함 변환과 이벤트 부분 편집",
+      "depends_on": [],
+      "files": [
+        "src/CubaseCompleteMcp.Core/MidiComposition.cs",
+        "src/CubaseCompleteMcp.Core/MidiEventLocation.cs"
+      ],
+      "symbols": [
+        "SelectEvents/Transform/Quantize/Humanize",
+        "update_events/remove_events/move_part/resize_part/duplicate_part"
+      ],
+      "implementation_decisions": [
+        "문서/파트 좌표 명시",
+        "원래 onset 반개구간 선택",
+        "그룹 timing 교집합 clamp",
+        "bulk atomic update"
+      ],
+      "targeted_cases_planned_not_run": [
+        "직속+파트 transpose",
+        "끝 경계 group humanize",
+        "동시 CC 보존 개별음 수정"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W02",
+      "title": "SMF 순서와 음악 metadata",
+      "depends_on": [],
+      "files": [
+        "src/CubaseCompleteMcp.Core/StandardMidiFile.cs",
+        "src/CubaseCompleteMcp.Core/MidiWireOrder.cs",
+        "src/CubaseCompleteMcp.Core/MidiComposition.cs"
+      ],
+      "symbols": [
+        "ReadTrack/PendingNote/FinishNote/DecodeMeta",
+        "WireEvent/WriteTrack/AddWireEvents"
+      ],
+      "implementation_decisions": [
+        "imported 동일tick 순서 보존",
+        "generated state-before-note",
+        "tempo24bit 표현범위 검사",
+        "meter/SysEx metadata provenance"
+      ],
+      "targeted_cases_planned_not_run": [
+        "Program-before-note",
+        "RPN/NRPN 순서",
+        "tempo overflow",
+        "time signature 4bytes"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W03",
+      "title": "트랙과 tempo/meter 정확 비교",
+      "depends_on": [
+        "W01",
+        "W02"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/WorkflowPolicies.cs",
+        "src/CubaseCompleteMcp.Core/MidiSemanticComparer.cs"
+      ],
+      "symbols": [
+        "MidiImportCausality.Compare",
+        "compare_project_roundtrip"
+      ],
+      "implementation_decisions": [
+        "explicit track binding",
+        "origin offset 정수비 비교",
+        "expected project map 정책",
+        "event multiset와 field별 evidence"
+      ],
+      "targeted_cases_planned_not_run": [
+        "트랙 교환",
+        "tempo-only 차이",
+        "960PPQ 1tick",
+        "origin offset",
+        "중복 이벤트 수량"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W04",
+      "title": "대상 plugin/mixer 조회 수정",
+      "depends_on": [],
+      "files": [
+        "src/CubaseCompleteMcp.Broker/CubaseController.Reads.cs",
+        "src/CubaseCompleteMcp.Core/MidiRemoteDriverGenerator.cs"
+      ],
+      "symbols": [
+        "PluginReadAsync/MixerGetAsync/DirectReadAsync",
+        "directSnapshot/directGet/resolveDirectScope"
+      ],
+      "implementation_decisions": [
+        "target selector 보존",
+        "target subtree 시작",
+        "object_id 전달"
+      ],
+      "targeted_cases_planned_not_run": [
+        "A선택 B조회",
+        "child tag 중복",
+        "범위 밖 객체 거부"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W05",
+      "title": "객체 페이지와 plugin collection",
+      "depends_on": [
+        "W04"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/MidiRemoteDriverGenerator.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseController.Plugins.cs",
+        "src/CubaseCompleteMcp.Core/CompositionContracts.cs"
+      ],
+      "symbols": [
+        "directObject/pluginCatalog/pluginSet",
+        "EnumerationSnapshot",
+        "PlanPluginAsync"
+      ],
+      "implementation_decisions": [
+        "고정 membership snapshot",
+        "현재 값 재읽기",
+        "active/default/index/all",
+        "slot loaded identity guard"
+      ],
+      "targeted_cases_planned_not_run": [
+        "129parameters pagination",
+        "값변경 후 page 가능",
+        "객체교체 stale",
+        "기본collection UID 탐색"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W06",
+      "title": "문서 변경의 멱등 commit",
+      "depends_on": [
+        "W01"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/MidiComposition.cs",
+        "src/CubaseCompleteMcp.Core/CompositionWorkspaceStore.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseController.Reads.cs"
+      ],
+      "symbols": [
+        "DocumentOperation",
+        "Update/DocumentMutationReceipt"
+      ],
+      "implementation_decisions": [
+        "operation replay 먼저",
+        "revision CAS",
+        "문서+receipt 단일 commit",
+        "legacy session owner 유지"
+      ],
+      "targeted_cases_planned_not_run": [
+        "응답유실 add_notes 중복방지",
+        "동일revision 동시수정",
+        "저장실패 무변경"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W07",
+      "title": "영속 workspace와 재접속",
+      "depends_on": [
+        "W06"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/CompositionWorkspaceStore.cs",
+        "src/CubaseCompleteMcp.Core/BrokerClient.cs",
+        "src/CubaseCompleteMcp.Core/Contracts.cs",
+        "src/CubaseCompleteMcp.Broker/BrokerPipeService.cs"
+      ],
+      "symbols": [
+        "CreateWorkspaceAsync/AttachWorkspaceAsync",
+        "WorkspaceAttachment",
+        "CopyMigration"
+      ],
+      "implementation_decisions": [
+        "등록별 private credential namespace",
+        "public 결과 secret 없음",
+        "attachment session 귀속",
+        "v1 copy migration"
+      ],
+      "targeted_cases_planned_not_run": [
+        "다른등록 attach 거부",
+        "같은등록 재연결",
+        "v1복사 원본유지",
+        "미래schema 거부"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W08",
+      "title": "곡 구조와 연주 표현",
+      "depends_on": [
+        "W01",
+        "W02",
+        "W06"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/MusicalTimeMap.cs",
+        "src/CubaseCompleteMcp.Core/CompositionProfiles.cs",
+        "src/CubaseCompleteMcp.Core/MidiComposition.cs"
+      ],
+      "symbols": [
+        "CompositionSection/PerformanceProfile",
+        "TickToQuarter/QuarterToSeconds",
+        "ArticulationCompiler"
+      ],
+      "implementation_decisions": [
+        "part를 phrase 실체로 사용",
+        "tempo/meter 정수비 시간계산",
+        "role/음역/articulation 프로필",
+        "group timing"
+      ],
+      "targeted_cases_planned_not_run": [
+        "박자전환 bar 위치",
+        "tempo변화 길이",
+        "keyswitch pre-roll",
+        "CC/native 소유권"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W09",
+      "title": "MIDI 가져오기와 증거 export",
+      "depends_on": [
+        "W03",
+        "W04",
+        "W06"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Broker/CubaseController.Workflows.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseController.Planning.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseMidiEvidenceExporter.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseUiAutomation.cs"
+      ],
+      "symbols": [
+        "MidiImportAsync/PlanMidiImportAsync",
+        "ExportProjectMidiEvidenceAsync",
+        "ImportEvidenceReceipt"
+      ],
+      "implementation_decisions": [
+        "revision/hash/origin/옵션 고정",
+        "source별 unique tag",
+        "fresh whole-project SMF 추출",
+        "managed generation 교체"
+      ],
+      "targeted_cases_planned_not_run": [
+        "동명트랙 1:1",
+        "stale export 거부",
+        "옵션미확인 pause",
+        "부분 import",
+        "generation 교체중단"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W10",
+      "title": "악기 라우팅과 native 표현 어댑터",
+      "depends_on": [
+        "W04",
+        "W05",
+        "W08"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Broker/CubaseInstrumentAdapter.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseRoutingAdapter.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseAutomationAdapter.cs"
+      ],
+      "symbols": [
+        "EnsureSelectedTrackAsync",
+        "ApplyInstrumentProfileAsync",
+        "RouteAsync",
+        "ApplyAutomationAsync"
+      ],
+      "implementation_decisions": [
+        "지원된 공식 UI경로",
+        "preset/sample evidence 분리",
+        "capability/execution/pause 분리",
+        "native in-place 한계명시"
+      ],
+      "targeted_cases_planned_not_run": [
+        "선택일치 뒤 routing만 호출",
+        "동명대상 거부",
+        "missing sample 재관찰",
+        "CC/native 중복 거부"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W11",
+      "title": "작곡 작업 실행과 재개",
+      "depends_on": [
+        "W06",
+        "W07",
+        "W09",
+        "W10",
+        "W12"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/CompositionJobStore.cs",
+        "src/CubaseCompleteMcp.Core/CompositionJobPlanner.cs",
+        "src/CubaseCompleteMcp.Broker/CompositionJobRunner.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseController.Composition.cs",
+        "src/CubaseCompleteMcp.Core/ExecutionJournal.cs",
+        "src/CubaseCompleteMcp.Broker/BrokerPipeService.cs"
+      ],
+      "symbols": [
+        "OutputReference resolver",
+        "StepRecord transitions",
+        "JobAuthorizationReceipt",
+        "MonitorIdleAsync"
+      ],
+      "implementation_decisions": [
+        "typed 결과바인딩",
+        "관측identity→허용 evidence 단계",
+        "unknown 무재송신",
+        "durable authorization",
+        "host 순차/activeJobs"
+      ],
+      "targeted_cases_planned_not_run": [
+        "import unverified 후 evidence만",
+        "unknown 재개",
+        "새ID 우회거부",
+        "crash receipt 복구",
+        "client없이 activejob 유지"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W12",
+      "title": "프로젝트 사본과 출력 계획",
+      "depends_on": [
+        "W04",
+        "W06",
+        "W08"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Broker/CubaseController.Workflows.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseController.Planning.cs",
+        "src/CubaseCompleteMcp.Broker/CubaseExportAdapter.cs",
+        "src/CubaseCompleteMcp.Broker/ExportDialogReading.cs",
+        "src/CubaseCompleteMcp.Core/WorkflowPolicies.cs"
+      ],
+      "symbols": [
+        "CreateFromTemplateAsync",
+        "ExportPlan/ObserveExportAsync",
+        "PublishNewArtifactAsync"
+      ],
+      "implementation_decisions": [
+        "template identity와 media 구분",
+        "range/bus/profile 고정",
+        "unique staging",
+        "no-overwrite 원자 publish",
+        "strict overwrite 미지원 정직표시"
+      ],
+      "targeted_cases_planned_not_run": [
+        "동일길이 다른range 거부",
+        "export profile mismatch",
+        "목적지 경쟁파일 보존",
+        "부분파일 재렌더 없음"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W13",
+      "title": "오디오 관측과 수정 피드백",
+      "depends_on": [
+        "W08",
+        "W11",
+        "W12"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Core/AudioSignalAnalyzer.cs",
+        "src/CubaseCompleteMcp.Core/CompositionProfiles.cs",
+        "src/CubaseCompleteMcp.Server/CubaseTools.cs"
+      ],
+      "symbols": [
+        "AnalyzeAsync",
+        "AudioAnalysisReceipt",
+        "QualityFeedback",
+        "get_artifact"
+      ],
+      "implementation_decisions": [
+        "streaming PCM",
+        "samplepeak/RMS와 truepeak/LUFS 구분",
+        "role별 발음 evidence",
+        "구간별 revision patch"
+      ],
+      "targeted_cases_planned_not_run": [
+        "정상길이 무음",
+        "full-scale 연속sample",
+        "한쪽채널 누락",
+        "의도적 휴지부",
+        "unsupported metric null"
+      ],
+      "status": "specified_not_implemented"
+    },
+    {
+      "id": "W14",
+      "title": "호환 계약과 문서 연결",
+      "depends_on": [
+        "W01",
+        "W02",
+        "W03",
+        "W04",
+        "W05",
+        "W06",
+        "W07",
+        "W08",
+        "W09",
+        "W10",
+        "W11",
+        "W12",
+        "W13"
+      ],
+      "files": [
+        "src/CubaseCompleteMcp.Server/CubaseTools.cs",
+        "src/CubaseCompleteMcp.Core/OperationPlanner.cs",
+        "src/CubaseCompleteMcp.Core/CapabilityRegistry.cs",
+        "docs/capability-matrix.md",
+        "docs/midi-composition.md",
+        "docs/USAGE.md",
+        "README.md"
+      ],
+      "symbols": [
+        "Composition MCP tool",
+        "capability negotiation",
+        "effect/risk classification"
+      ],
+      "implementation_decisions": [
+        "legacy defaults 유지",
+        "미지원 backend 실행불가 표시",
+        "schema별 migration",
+        "신규 live 검증 주장 없음"
+      ],
+      "targeted_cases_planned_not_run": [
+        "공개인자 broker 전달",
+        "신규action 분류",
+        "old driver unsupported",
+        "legacy compare scope 표시"
+      ],
+      "status": "specified_not_implemented"
+    }
+  ],
+  "shared_file_owners": {
+    "MidiComposition.cs": "core integration owner",
+    "StandardMidiFile.cs": "SMF owner",
+    "CubaseTools.cs/OperationPlanner.cs/Contracts.cs": "interface integration owner"
+  },
+  "review_status": "PASS_IMPLEMENTATION_SPEC",
+  "push_scope": "implementation_preparation_documents_only"
+}
