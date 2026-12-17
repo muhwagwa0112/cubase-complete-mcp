@@ -25,6 +25,26 @@ public sealed class EffectLedgerTests
     private static int DocumentCount(ControllerHarness harness) =>
         harness.Compositions.Execute("list_documents", new JsonObject(), "session-a")["count"]!.GetValue<int>();
 
+    private static (string DocumentId, string TrackId) CreateNoteDocument(ControllerHarness harness)
+    {
+        var created = harness.Compositions.Execute("create_document",
+            new JsonObject { ["name"] = "Local validation target" }, "session-a");
+        var documentId = created["document"]!["id"]!.GetValue<string>();
+        var trackId = harness.Compositions.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead"
+        }, "session-a")["target_id"]!.GetValue<string>();
+        harness.Compositions.Execute("add_notes", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId,
+            ["events"] = new JsonArray(new JsonObject
+            {
+                ["tick"] = 0, ["duration_ticks"] = 480, ["note"] = 60, ["velocity"] = 100
+            })
+        }, "session-a");
+        return (documentId, trackId);
+    }
+
     [Fact]
     public async Task LocalBatch_CommittedEffectIsAppliedWithoutHostDispatch_AndReplays()
     {
@@ -387,5 +407,195 @@ public sealed class EffectLedgerTests
         }
         var stillThere = harness.Compositions.Execute("get_document", new JsonObject { ["document_id"] = documentId }, "session-a");
         Assert.Equal(" Range safety ", stillThere["document"]!["name"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task LocalValidationFailure_IsKnownNoEffect_AndDoesNotPoisonOperationId()
+    {
+        using var harness = new ControllerHarness();
+        var operationId = Guid.NewGuid().ToString();
+        var invalid = await harness.SendAsync("midi.compose", new JsonObject
+        {
+            ["action"] = "create_document", ["name"] = "Invalid PPQ", ["ppq"] = 1
+        }, operationId: operationId);
+
+        Assert.Equal(ResultStatus.Error, invalid.Status);
+        Assert.Equal(ExecutionState.NotStarted, invalid.ExecutionState);
+        Assert.NotEqual(ErrorCodes.OutcomeUnknown, invalid.Error!.Code);
+        Assert.Null(harness.Journal.Get("session-a", operationId));
+        Assert.Equal(0, DocumentCount(harness));
+
+        var fixedRequest = await harness.SendAsync("midi.compose", new JsonObject
+        {
+            ["action"] = "create_document", ["name"] = "Valid PPQ", ["ppq"] = 480
+        }, operationId: operationId);
+        Assert.Equal(ResultStatus.Ok, fixedRequest.Status);
+        Assert.Equal(ExecutionState.Applied, fixedRequest.ExecutionState);
+        Assert.Equal(1, DocumentCount(harness));
+        Assert.Equal(JournalState.Completed, harness.Journal.Get("session-a", operationId)!.State);
+    }
+
+    [Fact]
+    public async Task ConfirmedReplaceRangeValidationFailure_KeepsApprovalUnconsumed_AndFreshPlanSucceeds()
+    {
+        using var harness = new ControllerHarness();
+        var (documentId, trackId) = CreateNoteDocument(harness);
+        var invalidArguments = new JsonObject
+        {
+            ["action"] = "replace_range", ["document_id"] = documentId, ["track_id"] = trackId,
+            ["start_tick"] = 0, ["end_tick"] = 480, ["events"] = new JsonArray(new JsonObject())
+        };
+        var proposal = await harness.SendAsync("midi.compose", (JsonObject)invalidArguments.DeepClone());
+        Assert.Equal(ResultStatus.RequiresConfirmation, proposal.Status);
+        var confirmationId = proposal.Data!["confirmation_id"]!.GetValue<string>();
+        var operationId = proposal.OperationId!;
+
+        var failed = await harness.SendAsync("midi.compose", (JsonObject)invalidArguments.DeepClone(), confirmationId);
+
+        Assert.Equal(ResultStatus.Error, failed.Status);
+        Assert.Equal(ExecutionState.NotStarted, failed.ExecutionState);
+        Assert.NotEqual(ErrorCodes.OutcomeUnknown, failed.Error!.Code);
+        Assert.Null(harness.Journal.Get("session-a", operationId));
+        Assert.True(harness.Confirmations.Validate(confirmationId, "session-a",
+            "midi.compose.replace_range", invalidArguments).Ok);
+        var unchanged = harness.Compositions.LoadDocument(documentId, "session-a");
+        Assert.Equal(60, unchanged.Tracks.Single(track => track.Id == trackId).Events.Single(item => item.Type == "note").Note);
+        Assert.Equal(1, DocumentCount(harness));
+
+        var corrected = new JsonObject
+        {
+            ["action"] = "replace_range", ["document_id"] = documentId, ["track_id"] = trackId,
+            ["start_tick"] = 0, ["end_tick"] = 480, ["events"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "note", ["tick"] = 240, ["duration_ticks"] = 120, ["note"] = 67, ["velocity"] = 90
+            })
+        };
+        var freshPlan = await harness.SendAsync("midi.compose", (JsonObject)corrected.DeepClone(), operationId: operationId);
+        Assert.Equal(ResultStatus.RequiresConfirmation, freshPlan.Status);
+        Assert.Equal(operationId, freshPlan.OperationId);
+        Assert.NotEqual(confirmationId, freshPlan.Data!["confirmation_id"]!.GetValue<string>());
+        var committed = await harness.SendAsync("midi.compose", (JsonObject)corrected.DeepClone(),
+            confirmationId: freshPlan.Data["confirmation_id"]!.GetValue<string>());
+        Assert.Equal(ResultStatus.Ok, committed.Status);
+        Assert.Equal(ExecutionState.Applied, committed.ExecutionState);
+        var replaced = harness.Compositions.LoadDocument(documentId, "session-a");
+        var notes = replaced.Tracks.Single(track => track.Id == trackId).Events.Where(item => item.Type == "note").ToArray();
+        Assert.Single(notes);
+        Assert.Equal(67, notes[0].Note);
+        Assert.Equal(240, notes[0].Tick);
+    }
+
+    [Fact]
+    public async Task ExportFileExistingWithoutOverwrite_IsKnownNoEffect_AndSameIdCanBeReplanned()
+    {
+        using var harness = new ControllerHarness();
+        var created = harness.Compositions.Execute("create_document",
+            new JsonObject { ["name"] = "Existing output target" }, "session-a");
+        var documentId = created["document"]!["id"]!.GetValue<string>();
+        var output = Path.Combine(harness.Root, "existing-output.mid");
+        byte[] original = [1, 2, 3, 4];
+        File.WriteAllBytes(output, original);
+        var operationId = Guid.NewGuid().ToString();
+        var arguments = new JsonObject
+        {
+            ["action"] = "export_file", ["document_id"] = documentId, ["path"] = output
+        };
+
+        var refused = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(), operationId: operationId);
+
+        Assert.Equal(ResultStatus.Error, refused.Status);
+        Assert.Equal(ExecutionState.NotStarted, refused.ExecutionState);
+        Assert.NotEqual(ErrorCodes.OutcomeUnknown, refused.Error!.Code);
+        Assert.Equal(original, File.ReadAllBytes(output));
+        Assert.Null(harness.Journal.Get("session-a", operationId));
+
+        arguments["overwrite"] = true;
+        var freshPlan = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(), operationId: operationId);
+        Assert.Equal(ResultStatus.RequiresConfirmation, freshPlan.Status);
+        Assert.Equal(operationId, freshPlan.OperationId);
+        var committed = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(),
+            confirmationId: freshPlan.Data!["confirmation_id"]!.GetValue<string>());
+        Assert.Equal(ResultStatus.Ok, committed.Status);
+        Assert.Equal("MThd", System.Text.Encoding.ASCII.GetString(File.ReadAllBytes(output), 0, 4));
+    }
+
+    [Fact]
+    public async Task ExportFileFailureAfterCommitHook_IsUnknown_ConsumesApprovalAndNeverReplays()
+    {
+        using var harness = new ControllerHarness();
+        var created = harness.Compositions.Execute("create_document",
+            new JsonObject { ["name"] = "Write failure target" }, "session-a");
+        var documentId = created["document"]!["id"]!.GetValue<string>();
+        var output = Path.Combine(harness.Root, "write-failure.mid");
+        byte[] original = [1, 2, 3, 4];
+        File.WriteAllBytes(output, original);
+        var operationId = Guid.NewGuid().ToString();
+        var arguments = new JsonObject
+        {
+            ["action"] = "export_file", ["document_id"] = documentId, ["path"] = output, ["overwrite"] = true
+        };
+        var proposal = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(), operationId: operationId);
+        Assert.Equal(ResultStatus.RequiresConfirmation, proposal.Status);
+        var confirmationId = proposal.Data!["confirmation_id"]!.GetValue<string>();
+        using var lockDestination = new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        var failedAfterCommit = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(), confirmationId);
+
+        Assert.Equal(ResultStatus.Unverified, failedAfterCommit.Status);
+        Assert.Equal(ExecutionState.Unknown, failedAfterCommit.ExecutionState);
+        Assert.Equal(ErrorCodes.OutcomeUnknown, failedAfterCommit.Error!.Code);
+        Assert.Equal(original, File.ReadAllBytes(output));
+        var journal = harness.Journal.Get("session-a", operationId)!;
+        Assert.Equal(JournalState.Unknown, journal.State);
+        Assert.Equal(ExecutionState.Unknown, journal.ExecutionState);
+        Assert.False(harness.Confirmations.Validate(confirmationId, "session-a",
+            "midi.compose.export_file", arguments).Ok);
+        var retry = await harness.SendAsync("midi.compose", (JsonObject)arguments.DeepClone(), operationId: operationId);
+        Assert.Equal(ErrorCodes.OutcomeUnknown, retry.Error!.Code);
+        Assert.Equal(ExecutionState.Unknown, retry.ExecutionState);
+    }
+
+    [Fact]
+    public async Task BatchDocumentValidationFailure_DoesNotConsumeApprovalOrLeaveUnknown()
+    {
+        using var harness = new ControllerHarness();
+        var (documentId, trackId) = CreateNoteDocument(harness);
+        var invalidArguments = new JsonObject
+        {
+            ["action"] = "replace_range", ["document_id"] = documentId, ["track_id"] = trackId,
+            ["start_tick"] = 0, ["end_tick"] = 480, ["events"] = new JsonArray(new JsonObject())
+        };
+        var invalidBatch = Batch(Child("replace", "midi.compose", invalidArguments));
+        var proposal = await harness.SendAsync("batch", (JsonObject)invalidBatch.DeepClone());
+        Assert.Equal(ResultStatus.RequiresConfirmation, proposal.Status);
+        var confirmationId = proposal.Data!["confirmation_id"]!.GetValue<string>();
+        var operationId = proposal.OperationId!;
+
+        var failed = await harness.SendAsync("batch", (JsonObject)invalidBatch.DeepClone(), confirmationId);
+
+        Assert.Equal(ResultStatus.Error, failed.Status);
+        Assert.Equal(ExecutionState.NotStarted, failed.ExecutionState);
+        Assert.NotEqual(ErrorCodes.OutcomeUnknown, failed.Error!.Code);
+        Assert.Null(harness.Journal.Get("session-a", operationId));
+        Assert.True(harness.Confirmations.Validate(confirmationId, "session-a", "batch.run", invalidBatch).Ok);
+        Assert.Equal(60, harness.Compositions.LoadDocument(documentId, "session-a")
+            .Tracks.Single(track => track.Id == trackId).Events.Single(item => item.Type == "note").Note);
+
+        invalidArguments["events"] = new JsonArray(new JsonObject
+        {
+            ["type"] = "note", ["tick"] = 240, ["duration_ticks"] = 120, ["note"] = 69, ["velocity"] = 80
+        });
+        var correctedBatch = Batch(Child("replace", "midi.compose", (JsonObject)invalidArguments.DeepClone()));
+        var freshPlan = await harness.SendAsync("batch", (JsonObject)correctedBatch.DeepClone(), operationId: operationId);
+        Assert.Equal(ResultStatus.RequiresConfirmation, freshPlan.Status);
+        Assert.Equal(operationId, freshPlan.OperationId);
+        var applied = await harness.SendAsync("batch", (JsonObject)correctedBatch.DeepClone(),
+            confirmationId: freshPlan.Data!["confirmation_id"]!.GetValue<string>());
+        Assert.Equal(ResultStatus.Ok, applied.Status);
+        Assert.Equal(ExecutionState.Applied, applied.ExecutionState);
+        var note = harness.Compositions.LoadDocument(documentId, "session-a")
+            .Tracks.Single(track => track.Id == trackId).Events.Single(item => item.Type == "note");
+        Assert.Equal(69, note.Note);
+        Assert.Equal(240, note.Tick);
     }
 }

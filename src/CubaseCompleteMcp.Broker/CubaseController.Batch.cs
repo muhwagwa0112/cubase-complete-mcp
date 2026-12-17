@@ -1,4 +1,3 @@
-using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -211,28 +210,32 @@ public sealed partial class CubaseController
                 }
                 else if (child.Operation.Scope == OperationScope.Document)
                 {
-                    if (!childContext.MarkDispatched())
+                    var localEffectStarted = false;
+                    void BeforeLocalEffect()
                     {
-                        response = NotStarted(childRequest, ErrorCodes.ConfirmationUnavailable,
-                            "The approval was already used by another request; no local effect was started.");
+                        if (!childContext.MarkDispatched())
+                            throw new PlanException(ErrorCodes.ConfirmationUnavailable,
+                                "The approval was already used by another request; no local effect was started.");
+                        localEffectStarted = true;
                     }
-                    else
+                    try
                     {
-                        try
-                        {
-                            response = BrokerResponse.Success(childRequest.Id,
-                                _compositions.Execute(child.Operation.Action, child.Operation.Arguments, session),
-                                "midi_composition+smf", true, executionState: ExecutionState.Applied,
-                                warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."])
-                                with { OperationId = childOperationId };
-                        }
-                        catch (Exception error) when (error is PlanException or ArgumentException or InvalidOperationException or IOException
-                            or InvalidDataException or JsonException or FormatException or UnauthorizedAccessException or TimeoutException)
-                        {
+                        var localData = _compositions.Execute(child.Operation.Action, child.Operation.Arguments, session, BeforeLocalEffect);
+                        if (!localEffectStarted)
+                            throw new InvalidOperationException("The local document action completed without invoking its effect hook.");
+                        response = BrokerResponse.Success(childRequest.Id, localData, "midi_composition+smf", true,
+                            executionState: ExecutionState.Applied,
+                            warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."])
+                            with { OperationId = childOperationId };
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        if (localEffectStarted)
                             response = BrokerResponse.OutcomeUnknown(childRequest.Id,
                                 $"The local document effect failed after it was recorded as dispatching: {error.Message} ({Origin(error)})")
                                 with { OperationId = childOperationId };
-                        }
+                        else
+                            response = LocalDocumentFailure(childRequest, childOperationId, error);
                     }
                 }
                 else

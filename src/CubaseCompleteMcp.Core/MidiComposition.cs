@@ -74,62 +74,70 @@ public sealed class MidiCompositionService
         Directory.CreateDirectory(_root);
     }
 
-    public JsonObject Execute(string action, JsonObject arguments, string clientSessionId)
+    public JsonObject Execute(string action, JsonObject arguments, string clientSessionId, Action? beforeEffect = null)
     {
         var normalized = action.Trim().ToLowerInvariant();
+        var effectNotified = false;
+        void BeforeEffect()
+        {
+            if (effectNotified) return;
+            effectNotified = true;
+            beforeEffect?.Invoke();
+        }
         return normalized switch
         {
-            "create" or "create_document" => Create(arguments, clientSessionId),
+            "create" or "create_document" => Create(arguments, clientSessionId, BeforeEffect),
             "list" or "list_documents" => List(clientSessionId),
             "get" or "get_document" => Get(arguments, clientSessionId),
-            "delete" or "delete_document" => Delete(arguments, clientSessionId),
-            "add_track" => AddTrack(arguments, clientSessionId),
-            "remove_track" => RemoveTrack(arguments, clientSessionId),
-            "rename_track" => RenameTrack(arguments, clientSessionId),
-            "create_part" => CreatePart(arguments, clientSessionId),
-            "remove_part" => RemovePart(arguments, clientSessionId),
-            "add_notes" => AddNotes(arguments, clientSessionId),
-            "add_chords" => AddChords(arguments, clientSessionId),
-            "add_drum_pattern" => AddDrumPattern(arguments, clientSessionId),
-            "add_cc" => AddTypedEvents(arguments, clientSessionId, "cc"),
-            "add_pitch_bend" => AddTypedEvents(arguments, clientSessionId, "pitch_bend"),
-            "add_channel_pressure" => AddTypedEvents(arguments, clientSessionId, "channel_pressure"),
-            "add_poly_pressure" => AddTypedEvents(arguments, clientSessionId, "poly_pressure"),
-            "add_program_change" => AddTypedEvents(arguments, clientSessionId, "program_change"),
-            "add_tempo" => AddTypedEvents(arguments, clientSessionId, "tempo"),
-            "add_time_signature" => AddTypedEvents(arguments, clientSessionId, "time_signature"),
-            "add_key_signature" => AddTypedEvents(arguments, clientSessionId, "key_signature"),
-            "add_marker" => AddTypedEvents(arguments, clientSessionId, "marker"),
-            "add_lyrics" => AddTypedEvents(arguments, clientSessionId, "lyric"),
-            "add_events" => AddTypedEvents(arguments, clientSessionId, null),
-            "quantize" => Transform(arguments, clientSessionId, Quantize),
-            "transpose" => Transform(arguments, clientSessionId, Transpose),
-            "humanize" => Transform(arguments, clientSessionId, Humanize),
-            "replace_range" => ReplaceRange(arguments, clientSessionId),
-            "render" or "render_file" or "export_file" => Render(arguments, clientSessionId),
+            "delete" or "delete_document" => Delete(arguments, clientSessionId, BeforeEffect),
+            "add_track" => AddTrack(arguments, clientSessionId, BeforeEffect),
+            "remove_track" => RemoveTrack(arguments, clientSessionId, BeforeEffect),
+            "rename_track" => RenameTrack(arguments, clientSessionId, BeforeEffect),
+            "create_part" => CreatePart(arguments, clientSessionId, BeforeEffect),
+            "remove_part" => RemovePart(arguments, clientSessionId, BeforeEffect),
+            "add_notes" => AddNotes(arguments, clientSessionId, BeforeEffect),
+            "add_chords" => AddChords(arguments, clientSessionId, BeforeEffect),
+            "add_drum_pattern" => AddDrumPattern(arguments, clientSessionId, BeforeEffect),
+            "add_cc" => AddTypedEvents(arguments, clientSessionId, "cc", BeforeEffect),
+            "add_pitch_bend" => AddTypedEvents(arguments, clientSessionId, "pitch_bend", BeforeEffect),
+            "add_channel_pressure" => AddTypedEvents(arguments, clientSessionId, "channel_pressure", BeforeEffect),
+            "add_poly_pressure" => AddTypedEvents(arguments, clientSessionId, "poly_pressure", BeforeEffect),
+            "add_program_change" => AddTypedEvents(arguments, clientSessionId, "program_change", BeforeEffect),
+            "add_tempo" => AddTypedEvents(arguments, clientSessionId, "tempo", BeforeEffect),
+            "add_time_signature" => AddTypedEvents(arguments, clientSessionId, "time_signature", BeforeEffect),
+            "add_key_signature" => AddTypedEvents(arguments, clientSessionId, "key_signature", BeforeEffect),
+            "add_marker" => AddTypedEvents(arguments, clientSessionId, "marker", BeforeEffect),
+            "add_lyrics" => AddTypedEvents(arguments, clientSessionId, "lyric", BeforeEffect),
+            "add_events" => AddTypedEvents(arguments, clientSessionId, null, BeforeEffect),
+            "quantize" => Transform(arguments, clientSessionId, Quantize, BeforeEffect),
+            "transpose" => Transform(arguments, clientSessionId, Transpose, BeforeEffect),
+            "humanize" => Transform(arguments, clientSessionId, Humanize, BeforeEffect),
+            "replace_range" => ReplaceRange(arguments, clientSessionId, BeforeEffect),
+            "render" or "render_file" or "export_file" => Render(arguments, clientSessionId, BeforeEffect),
             "inspect_file" => InspectFile(arguments),
             "compare_file" => CompareFile(arguments, clientSessionId),
-            "import_file" => ImportFile(arguments, clientSessionId),
+            "import_file" => ImportFile(arguments, clientSessionId, BeforeEffect),
             _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unsupported MIDI composition action.")
         };
     }
 
     public (MidiCompositionDocument Document, string Path, byte[] Bytes) RenderDocument(
-        string documentId, string clientSessionId, string? requestedPath = null, bool overwrite = false)
+        string documentId, string clientSessionId, string? requestedPath = null, bool overwrite = false, Action? beforeEffect = null)
     {
         var document = Load(documentId, clientSessionId);
         var bytes = StandardMidiFile.Write(document);
         var path = requestedPath is null
             ? Path.Combine(SessionRoot(clientSessionId), "renders", SafeFileName(document.Name) + "-" + document.Id + ".mid")
             : ValidateMidiPath(requestedPath, requireExisting: false);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if (File.Exists(path) && !overwrite && requestedPath is not null)
             throw new IOException($"The MIDI file already exists: {path}. Set overwrite=true through the confirmation flow.");
+        beforeEffect?.Invoke();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         WriteAtomic(path, bytes);
         return (document, path, bytes);
     }
 
-    private JsonObject Create(JsonObject arguments, string session)
+    private JsonObject Create(JsonObject arguments, string session, Action beforeEffect)
     {
         var ppq = arguments["ppq"]?.GetValue<int>() ?? 480;
         if (ppq is < 24 or > 32767) throw new ArgumentOutOfRangeException(nameof(arguments), "ppq must be between 24 and 32767.");
@@ -148,7 +156,7 @@ public sealed class MidiCompositionService
         {
             ["type"] = "time_signature", ["tick"] = 0, ["numerator"] = numerator, ["denominator"] = denominator
         }, null));
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return DocumentReply(document, session, "created");
     }
 
@@ -172,19 +180,20 @@ public sealed class MidiCompositionService
     private JsonObject Get(JsonObject arguments, string session) =>
         DocumentReply(Load(RequireString(arguments, "document_id"), session), session, "loaded");
 
-    private JsonObject Delete(JsonObject arguments, string session)
+    private JsonObject Delete(JsonObject arguments, string session, Action beforeEffect)
     {
         var id = RequireDocumentId(arguments);
         var path = DocumentPath(id, session);
         lock (LockFor(path))
         {
             if (!File.Exists(path)) throw new FileNotFoundException("MIDI composition document was not found.", path);
+            beforeEffect();
             File.Delete(path);
         }
         return new JsonObject { ["document_id"] = id, ["deleted"] = true, ["verified"] = !File.Exists(path) };
     }
 
-    private JsonObject AddTrack(JsonObject arguments, string session)
+    private JsonObject AddTrack(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         if (document.Tracks.Count >= MaximumTracks) throw new InvalidOperationException($"A document cannot exceed {MaximumTracks} tracks.");
@@ -192,30 +201,30 @@ public sealed class MidiCompositionService
         ValidateRange(channel, 0, 15, "channel");
         var track = new MidiCompositionTrack { Id = NewId("trk"), Name = RequiredOrDefault(arguments, "name", $"Track {document.Tracks.Count}"), Channel = channel };
         document.Tracks.Add(track);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, track.Id, "track_added");
     }
 
-    private JsonObject RemoveTrack(JsonObject arguments, string session)
+    private JsonObject RemoveTrack(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var track = FindTrack(document, arguments);
         if (document.Tracks.Count == 1) throw new InvalidOperationException("The conductor track cannot be the only track removed.");
         document.Tracks.Remove(track);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, track.Id, "track_removed");
     }
 
-    private JsonObject RenameTrack(JsonObject arguments, string session)
+    private JsonObject RenameTrack(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var track = FindTrack(document, arguments);
         track.Name = RequireString(arguments, "name");
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, track.Id, "track_renamed");
     }
 
-    private JsonObject CreatePart(JsonObject arguments, string session)
+    private JsonObject CreatePart(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var track = FindTrack(document, arguments);
@@ -224,21 +233,21 @@ public sealed class MidiCompositionService
         if (length <= 0) throw new ArgumentOutOfRangeException(nameof(arguments), "length_ticks must be positive.");
         var part = new MidiCompositionPart { Id = NewId("part"), Name = RequiredOrDefault(arguments, "name", "MIDI Part"), StartTick = start, LengthTicks = length };
         track.Parts.Add(part);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, part.Id, "part_created");
     }
 
-    private JsonObject RemovePart(JsonObject arguments, string session)
+    private JsonObject RemovePart(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var track = FindTrack(document, arguments);
         var part = FindPart(track, arguments);
         track.Parts.Remove(part);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, part.Id, "part_removed");
     }
 
-    private JsonObject AddNotes(JsonObject arguments, string session)
+    private JsonObject AddNotes(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
@@ -250,11 +259,11 @@ public sealed class MidiCompositionService
             target.Add(NormalizeEvent(node, track.Channel));
         }
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, null, "notes_added", source.Count);
     }
 
-    private JsonObject AddChords(JsonObject arguments, string session)
+    private JsonObject AddChords(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
@@ -277,11 +286,11 @@ public sealed class MidiCompositionService
             }
         }
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, null, "chords_added", added);
     }
 
-    private JsonObject AddDrumPattern(JsonObject arguments, string session)
+    private JsonObject AddDrumPattern(JsonObject arguments, string session, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
@@ -307,11 +316,11 @@ public sealed class MidiCompositionService
             }
         }
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, null, "drum_pattern_added", added);
     }
 
-    private JsonObject AddTypedEvents(JsonObject arguments, string session, string? forcedType)
+    private JsonObject AddTypedEvents(JsonObject arguments, string session, string? forcedType, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
@@ -323,21 +332,21 @@ public sealed class MidiCompositionService
             target.Add(NormalizeEvent(node, track.Channel));
         }
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, null, forcedType is null ? "events_added" : forcedType + "_added", source.Count);
     }
 
     private delegate int TransformOperation(MidiCompositionDocument document, MidiCompositionTrack track,
         MidiCompositionPart? part, JsonObject arguments);
 
-    private JsonObject Transform(JsonObject arguments, string session, TransformOperation operation)
+    private JsonObject Transform(JsonObject arguments, string session, TransformOperation operation, Action beforeEffect)
     {
         var document = LoadForUpdate(arguments, session);
         var track = FindTrack(document, arguments);
         var part = arguments["part_id"] is null ? null : FindPart(track, arguments);
         var changed = operation(document, track, part, arguments);
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         return MutationReply(document, part?.Id ?? track.Id, "transformed", changed);
     }
 
@@ -392,7 +401,7 @@ public sealed class MidiCompositionService
         return changed;
     }
 
-    private JsonObject ReplaceRange(JsonObject arguments, string session)
+    private JsonObject ReplaceRange(JsonObject arguments, string session, Action beforeEffect)
     {
         var (start, end, source) = ValidateReplaceRangeArguments(arguments);
         var document = LoadForUpdate(arguments, session);
@@ -401,7 +410,7 @@ public sealed class MidiCompositionService
         foreach (var item in source)
             target.Add(NormalizeEvent(item?.DeepClone().AsObject() ?? throw new ArgumentException("Every replacement event must be an object."), track.Channel));
         ValidateDocument(document);
-        Save(document, session);
+        Save(document, session, beforeEffect);
         var reply = MutationReply(document, null, "range_replaced", source.Count);
         reply["removed"] = removed;
         return reply;
@@ -423,12 +432,12 @@ public sealed class MidiCompositionService
         return (start, end, source);
     }
 
-    private JsonObject Render(JsonObject arguments, string session)
+    private JsonObject Render(JsonObject arguments, string session, Action beforeEffect)
     {
         var id = RequireDocumentId(arguments);
         var path = arguments["path"]?.GetValue<string>();
         var overwrite = arguments["overwrite"]?.GetValue<bool>() ?? false;
-        var result = RenderDocument(id, session, path, overwrite);
+        var result = RenderDocument(id, session, path, overwrite, beforeEffect);
         return new JsonObject
         {
             ["document"] = Summary(result.Document), ["path"] = result.Path, ["bytes"] = result.Bytes.Length,
@@ -448,7 +457,7 @@ public sealed class MidiCompositionService
         };
     }
 
-    private JsonObject ImportFile(JsonObject arguments, string session)
+    private JsonObject ImportFile(JsonObject arguments, string session, Action beforeEffect)
     {
         var path = ValidateMidiPath(RequireString(arguments, "path"), requireExisting: true);
         var bytes = File.ReadAllBytes(path);
@@ -456,7 +465,7 @@ public sealed class MidiCompositionService
         document.Id = NewId("midi");
         document.Name = arguments["name"]?.GetValue<string>() ?? document.Name;
         document.CreatedAt = document.ModifiedAt = DateTimeOffset.UtcNow;
-        Save(document, session);
+        Save(document, session, beforeEffect);
         var reply = DocumentReply(document, session, "imported");
         reply["source_path"] = path;
         reply["source_sha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -510,12 +519,17 @@ public sealed class MidiCompositionService
         }
     }
 
-    private void Save(MidiCompositionDocument document, string session)
+    private void Save(MidiCompositionDocument document, string session, Action beforeEffect)
     {
         ValidateDocument(document);
         document.ModifiedAt = DateTimeOffset.UtcNow;
         var path = DocumentPath(document.Id, session);
-        lock (LockFor(path)) WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(document, PipeProtocol.JsonOptions));
+        lock (LockFor(path))
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(document, PipeProtocol.JsonOptions);
+            beforeEffect();
+            WriteAtomic(path, bytes);
+        }
     }
 
     private static void WriteAtomic(string path, byte[] bytes)

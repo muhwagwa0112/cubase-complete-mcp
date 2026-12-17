@@ -83,6 +83,11 @@ public sealed partial class CubaseController
         _ => "read"
     };
 
+    private static BrokerResponse LocalDocumentFailure(BrokerRequest request, string operationId, Exception error) =>
+        BrokerResponse.Failure(request.Id, ResultStatus.Error,
+            error is PlanException plan ? plan.Code : "OPERATION_FAILED", error.Message,
+            executionState: ExecutionState.NotStarted) with { OperationId = operationId };
+
     private async Task<BrokerResponse> DocumentOperation(BrokerRequest request, NormalizedOperation operation,
         string session, CancellationToken cancellationToken)
     {
@@ -134,30 +139,42 @@ public sealed partial class CubaseController
             var early = JournalShortCircuit(request, begin);
             if (early is not null) return early;
             var entry = begin.Entry;
-            if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId))
-                return NotStarted(request, ErrorCodes.ConfirmationUnavailable,
-                    "The approval was already used by another request; no local effect was started.");
-
-            // The durable in-flight record and approval consumption both happen before the first local write.
-            entry = _journal.MarkDispatching(entry);
+            var effectStarted = false;
+            void BeforeEffect()
+            {
+                if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId))
+                    throw new PlanException(ErrorCodes.ConfirmationUnavailable,
+                        "The approval was already used by another request; no local effect was started.");
+                // The approval is consumed and the in-flight journal state is flushed only when the
+                // composition service is about to perform its first durable write/delete.
+                entry = _journal.MarkDispatching(entry);
+                effectStarted = true;
+            }
             BrokerResponse response;
             try
             {
-                var data = _compositions.Execute(operation.Action, operation.Arguments, session);
+                var data = _compositions.Execute(operation.Action, operation.Arguments, session, BeforeEffect);
+                if (!effectStarted)
+                    throw new InvalidOperationException("The local document action completed without invoking its effect hook.");
                 response = BrokerResponse.Success(request.Id, data, "midi_composition+smf", true,
                     warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."],
                     sessionRevision: _driver.Revision, executionState: ExecutionState.Applied) with { OperationId = operationId };
             }
-            catch (Exception error) when (error is PlanException or ArgumentException or InvalidOperationException or IOException
-                or InvalidDataException or JsonException or FormatException or UnauthorizedAccessException or TimeoutException)
+            catch (Exception error) when (error is not OutOfMemoryException)
             {
-                response = BrokerResponse.OutcomeUnknown(request.Id,
-                    $"The local document effect failed after it was recorded as dispatching: {error.Message} ({Origin(error)})") with
+                if (effectStarted)
+                    response = BrokerResponse.OutcomeUnknown(request.Id,
+                        $"The local document effect failed after it was recorded as dispatching: {error.Message} ({Origin(error)})") with
+                    {
+                        OperationId = operationId
+                    };
+                else
                 {
-                    OperationId = operationId
-                };
+                    _journal.DiscardUndispatched(entry);
+                    response = LocalDocumentFailure(request, operationId, error);
+                }
             }
-            _journal.Complete(entry, response);
+            if (effectStarted) _journal.Complete(entry, response);
             return response;
         }
 

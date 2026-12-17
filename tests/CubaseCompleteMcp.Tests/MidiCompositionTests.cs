@@ -287,6 +287,64 @@ public sealed class MidiCompositionTests : IDisposable
     }
 
     [Fact]
+    public void BeforeEffectHook_RunsOnlyWhenAValidatedLocalMutationIsAboutToCommit()
+    {
+        const string session = "before-effect-hook";
+        var invalidCreateCalls = 0;
+        Assert.Throws<ArgumentOutOfRangeException>(() => _service.Execute("create_document",
+            new JsonObject { ["name"] = "Invalid PPQ", ["ppq"] = 1 }, session, () => invalidCreateCalls++));
+        Assert.Equal(0, invalidCreateCalls);
+        Assert.Equal(0, _service.Execute("list_documents", new JsonObject(), session)["count"]!.GetValue<int>());
+
+        var createCalls = 0;
+        var documentsAtCommit = -1;
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Hook document" }, session, () =>
+        {
+            createCalls++;
+            documentsAtCommit = _service.Execute("list_documents", new JsonObject(), session)["count"]!.GetValue<int>();
+        });
+        Assert.Equal(1, createCalls);
+        Assert.Equal(0, documentsAtCommit);
+        var documentId = created["document"]!["id"]!.GetValue<string>();
+        var trackId = _service.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead"
+        }, session)["target_id"]!.GetValue<string>();
+        var beforeInvalidNote = GetJson(documentId, session);
+        var invalidNoteCalls = 0;
+        Assert.Throws<InvalidDataException>(() => _service.Execute("add_notes",
+            WithTarget(documentId, trackId, null, new JsonArray(new JsonObject())), session, () => invalidNoteCalls++));
+        Assert.Equal(0, invalidNoteCalls);
+        Assert.Equal(beforeInvalidNote, GetJson(documentId, session));
+
+        var output = Path.Combine(_root, "hook-output.mid");
+        var fileExistedAtCommit = true;
+        var renderCalls = 0;
+        _service.Execute("render_file", new JsonObject { ["document_id"] = documentId, ["path"] = output }, session, () =>
+        {
+            renderCalls++;
+            fileExistedAtCommit = File.Exists(output);
+        });
+        Assert.Equal(1, renderCalls);
+        Assert.False(fileExistedAtCommit);
+        Assert.True(File.Exists(output));
+        var originalBytes = File.ReadAllBytes(output);
+
+        var refusedCalls = 0;
+        Assert.Throws<IOException>(() => _service.Execute("render_file",
+            new JsonObject { ["document_id"] = documentId, ["path"] = output }, session, () => refusedCalls++));
+        Assert.Equal(0, refusedCalls);
+        Assert.Equal(originalBytes, File.ReadAllBytes(output));
+
+        var overwriteCalls = 0;
+        _service.Execute("render_file", new JsonObject
+        {
+            ["document_id"] = documentId, ["path"] = output, ["overwrite"] = true
+        }, session, () => overwriteCalls++);
+        Assert.Equal(1, overwriteCalls);
+    }
+
+    [Fact]
     public void CapabilityRegistry_ListsEveryCompositionAction()
     {
         var actions = CapabilityRegistry.MidiCompositionActions();
