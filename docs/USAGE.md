@@ -133,8 +133,10 @@ Every result carries `status` and `execution_state`:
   (`cubase_track list`, `cubase_transport get`, ...) before deciding what to do.
 - `Error` / `Offline` / `Unsupported`: refused or failed; `error.code` says why.
 
-`operation_id` (a UUID) makes a request idempotent: the same ID with the same plan returns the recorded result, and
-`cubase_diagnostics action=operation_status operation_id=...` reads it back later.
+`operation_id` (a UUID) makes a request idempotent within the broker session that owns the journal entry: the same ID
+with the same plan returns the recorded result, and `cubase_diagnostics action=operation_status operation_id=...`
+reads it back later. A reconnect starts a new session and does not inherit confirmations, handles, documents or
+journal entries from the previous connection.
 
 ## Tools at a glance
 
@@ -167,8 +169,9 @@ Cubase's Export Audio Mixdown dialog has no addressable controls and keeps its o
 
 Then `cubase_project action=export_audio path=<project folder>\Mixdown\<name>.wav expected_duration_seconds=<locator range>`
 names the file, reads every setting back from the dialog and exports the locator range once. If a setting differs it
-starts nothing and returns `EXPORT_SETTINGS_MISMATCH` with what it read. Keep Cubase in front while it runs; the
-dialog takes keyboard input.
+starts nothing and returns `EXPORT_SETTINGS_MISMATCH` with what it read. A truncated or incomplete OCR path returns
+`PATH_UNVERIFIED`; conflicting OCR passes return `EXPORT_SETTINGS_CONFLICT` (or `PATH_UNVERIFIED` for the path).
+None of these errors starts an export. Keep Cubase in front while it runs; the dialog takes keyboard input.
 
 ## Updating and uninstalling
 
@@ -187,6 +190,7 @@ dialog takes keyboard input.
 |---|---|
 | `connection_state: loopmidi_missing` | Install loopMIDI and create the two ports ([step 2](#2-create-the-loopmidi-ports)) |
 | `connection_state: ports_missing` | The two ports do not exist or are named differently; check the exact names |
+| `connection_state: cubase_not_running` | Start Cubase and open a project; the loopMIDI fields are read freshly even while Cubase is closed |
 | `driver_handshake_timeout` | Open a project in Cubase (the driver activates with a project); if loopMIDI was started after Cubase, restart Cubase |
 | `driver_build_id` differs from `doctor` | Close Cubase, run `setup` again, restart Cubase |
 | `api13_available: false` | Cubase older than 15.0.30: plug-in catalog and assignment are unavailable; update Cubase |
@@ -198,6 +202,8 @@ dialog takes keyboard input.
 | `FOREGROUND_NOT_CUBASE` | A rename or dialog step needs Cubase in front; bring it to the front and retry |
 | `FOREIGN_FILE_DIALOG_OPEN` | Another Cubase file dialog is open; close it first |
 | `EXPORT_SETTINGS_MISMATCH` | The export dialog is not set as in [WAV export setup](#wav-export-setup) |
+| `EXPORT_SETTINGS_CONFLICT` | OCR passes disagree about a setting; inspect the export dialog and retry; nothing was exported |
+| `PATH_UNVERIFIED` | The displayed export path was truncated, incomplete, or changed; nothing was exported |
 | `PLUGIN_CATALOG_UNAVAILABLE` | The host has no API 1.3 plug-in manager |
 
 Logs and state live in `%LOCALAPPDATA%\CubaseCompleteMCP` (journal, snapshots, installation receipts, backups).

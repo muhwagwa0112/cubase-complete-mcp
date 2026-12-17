@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+Offline validation only so far: these changes were checked against the fake host, generated driver and unit tests; a
+new live Cubase acceptance run is still required before treating them as live-validated.
+
+### Fixes
+
+- Batch accounting now follows committed effects instead of host dispatch attempts. Document/file-only batches report
+  `applied` and a real `applied_count`; `host_dispatched_count` and `local_effect_count` are separate. Local effects
+  are journaled in flight before they start, partial effects survive later failure or timeout, confirmed local-only
+  batches consume their approval, and same-session `operation_id` replay applies to standalone MIDI document/file
+  writes too. Journal child progress now records in-flight children as unknown after a crash instead of leaving them
+  replayable.
+- `export_audio` no longer accepts partial/truncated OCR paths or lossy lookalike folding. OCR passes that conflict
+  are refused (`EXPORT_SETTINGS_CONFLICT`), incomplete paths return `PATH_UNVERIFIED`, and the final target identity
+  is checked again immediately before Perform Audio Export.
+- `cubase_status` reads the loopMIDI process, configured ports and observed MIDI ports freshly even when Cubase is
+  closed, and reports `cubase_not_running` instead of a bogus handshake timeout or stale `ports_missing`.
+- `cubase_midi` now honours `options.action` when the top-level action is omitted. The tool description and
+  [MIDI composition](docs/midi-composition.md) examples use the actual schema: common fields at top level, additional
+  action-specific fields in `options`.
+- `replace_range` requires explicit `start_tick`, `end_tick` and `events` (validated before confirmation); there is no
+  implicit whole-target rewrite. Tempo values that cannot be represented in the 24-bit SMF microseconds field are
+  rejected instead of truncated. Same-tick rendering is deterministic and orders bank/program changes before notes.
+
 ## 1.0.0 (2026-10-16)
 
 First public release. Pipe protocol 2, driver contract 2. Validated live on Cubase 15.0.30 (MIDI Remote API 1.3): all
