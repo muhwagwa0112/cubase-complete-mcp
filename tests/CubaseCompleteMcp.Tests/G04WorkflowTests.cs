@@ -47,6 +47,8 @@ public sealed class G04WorkflowTests
         ExportOcrLine("Sample Rate", 376, 292), ExportOcrLine(rate, 501, 293),
         ExportOcrLine("Bit Depth", 377, 322), ExportOcrLine(bits, 501, 323));
 
+    private static readonly JsonObject AddictiveDrums = new() { ["uid"] = "4144324D58585858414444524D533200", ["name"] = "Addictive Drums 2", ["vendor"] = "XLN Audio", ["sub_categories"] = "Instrument|Drum" };
+
     [Fact]
     public async Task WFL01_CreateDeliversNameAndObservesTheNewTarget_RenameTouchesOnlyThePlannedTrack()
     {
@@ -236,6 +238,77 @@ public sealed class G04WorkflowTests
         var commit = await harness.SendAsync("plugin", (JsonObject)args.DeepClone(), proposal.Data["confirmation_id"]!.GetValue<string>());
         Assert.Equal(ErrorCodes.TargetChanged, commit.Error!.Code);
         Assert.Equal(0, harness.Driver.WriteCount("plugin.set"));
+    }
+
+    [Fact]
+    public async Task WFL05_HeavyPluginLoadStallsTheDriver_TheSlotIsStillVerifiedByItsUid()
+    {
+        // Live on Cubase 15.0.30: loading Addictive Drums 2 blocked the script ("execution timeout exceeded"), reads
+        // timed out meanwhile, and the assignment came back OUTCOME_UNKNOWN although the slot then held the right UID.
+        using var harness = new ControllerHarness();
+        harness.Driver.DriverPluginCatalog = [(JsonObject)AddictiveDrums.DeepClone()];
+        harness.Driver.DeferAssign = true;
+        harness.Driver.Select(harness.Driver.AddChannel("Drums"));
+        var busyReads = 0;
+        harness.Driver.Override = (operation, args) =>
+            operation == "plugin.get" && args["action"]?.GetValue<string>() == "inspect_slot" && harness.Driver.WriteCount("plugin.set") == 1 && busyReads++ < 3
+                ? new DriverReply(false, null, new BrokerError("DRIVER_TIMEOUT", "the script is busy loading the plug-in"), false, harness.Driver.Revision, true, harness.Driver.Epoch)
+                : null;
+
+        var result = await harness.ConfirmAndCommitAsync("plugin", new JsonObject { ["action"] = "assign", ["target_scope"] = "selected", ["object_id"] = 7, ["plugin_uid"] = AddictiveDrums["uid"]!.GetValue<string>() });
+
+        Assert.Equal(ResultStatus.Ok, result.Status);
+        Assert.Equal(ExecutionState.Applied, result.ExecutionState);
+        Assert.Equal(1, harness.Driver.WriteCount("plugin.set"));
+        Assert.True(busyReads >= 4, $"the busy reads were not waited out ({busyReads})");
+    }
+
+    [Fact]
+    public async Task WFL05_DeferredAssignmentTheHostRejected_IsReportedRejected()
+    {
+        using var harness = new ControllerHarness();
+        harness.Driver.DriverPluginCatalog = [(JsonObject)AddictiveDrums.DeepClone()];
+        harness.Driver.DeferAssign = true;
+        harness.Driver.AssignAccepted = false;
+        harness.Driver.Select(harness.Driver.AddChannel("Drums"));
+
+        var result = await harness.ConfirmAndCommitAsync("plugin", new JsonObject { ["action"] = "assign", ["target_scope"] = "selected", ["object_id"] = 7, ["plugin_uid"] = AddictiveDrums["uid"]!.GetValue<string>() });
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal("PLUGIN_ASSIGN_REJECTED", result.Error!.Code);
+        Assert.Equal(ExecutionState.Rejected, result.ExecutionState);
+    }
+
+    [Fact]
+    public async Task PLG01_MixerListWithATargetHandle_IsScopedToThatChannel()
+    {
+        // Live on Cubase 15.0.30: target_handle was ignored for root=mixer, so the whole 12-channel mixer was read.
+        using var harness = new ControllerHarness();
+        harness.Driver.AddChannel("Drums");
+        var master = harness.Driver.AddChannel("Stereo Out");
+        var handle = await harness.HandleForAsync(master);
+
+        var scoped = await harness.SendAsync("plugin", new JsonObject
+        {
+            ["action"] = "list", ["root"] = "mixer", ["target_handle"] = handle, ["object_id"] = 42,
+            ["parameter_offset"] = 128, ["max_total_parameters"] = 64, ["node_offset"] = 3, ["include_parameters"] = true
+        });
+        Assert.Equal(ResultStatus.Ok, scoped.Status);
+        var sent = harness.Driver.ReadArguments.Last(item => item.Operation == "plugin.get").Arguments;
+        Assert.Equal(master.UniqueId, sent["target"]!["unique_id"]!.GetValue<string>());
+        Assert.Equal("mixer", sent["root"]!.GetValue<string>());
+        Assert.Equal(42, sent["object_id"]!.GetValue<int>());
+        Assert.Equal(128, sent["parameter_offset"]!.GetValue<int>());
+        Assert.Equal(64, sent["max_total_parameters"]!.GetValue<int>());
+        Assert.Equal(3, sent["node_offset"]!.GetValue<int>());
+
+        await harness.SendAsync("plugin", new JsonObject { ["action"] = "list", ["root"] = "mixer" });
+        Assert.Null(harness.Driver.ReadArguments.Last(item => item.Operation == "plugin.get").Arguments["target"]);
+
+        await harness.SendAsync("direct", new JsonObject { ["action"] = "list", ["root"] = "mixer", ["node_offset"] = 9, ["max_total_parameters"] = 32 });
+        var direct = harness.Driver.ReadArguments.Last(item => item.Operation == "direct.get").Arguments;
+        Assert.Equal(9, direct["node_offset"]!.GetValue<int>());
+        Assert.Equal(32, direct["max_total_parameters"]!.GetValue<int>());
     }
 
     [Fact]

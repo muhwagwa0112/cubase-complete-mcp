@@ -157,8 +157,12 @@ public sealed record ControllerTimings(
     ObservationTimings Project,
     ObservationTimings Export,
     TimeSpan DialogStage,
-    TimeSpan MidiImportTotal)
+    TimeSpan MidiImportTotal,
+    ObservationTimings? PluginLoad = null)
 {
+    /// <summary>Observation of a plug-in assignment; a heavy instrument can keep the driver busy while it loads.</summary>
+    public ObservationTimings PluginLoadTimings => PluginLoad ?? ObservationTimings.PluginLoad;
+
     public static readonly ControllerTimings Default = new(ObservationTimings.TransportAndMixer,
         ObservationTimings.TrackAndPlugin, ObservationTimings.Project, ObservationTimings.Export,
         TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
