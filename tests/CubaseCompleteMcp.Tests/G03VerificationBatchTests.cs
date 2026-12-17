@@ -294,6 +294,281 @@ public sealed class G03VerificationBatchTests
         }, operationId: unknownId);
         var blocked = await harness.SendAsync("batch", new JsonObject { ["resume_operation_id"] = unknownId });
         Assert.NotEmpty(blocked.Data!["blocked_by_unknown_children"]!.AsArray());
+        Assert.Empty(blocked.Data["next_operations"]!.AsArray());
+        Assert.Contains(blocked.Data["blocked_children"]!.AsArray(),
+            item => item!["id"]!.GetValue<string>() == "p" && item["reason"]!.GetValue<string>() == "OUTCOME_UNKNOWN");
+        Assert.Contains(blocked.Data["blocked_children"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "q" && item["reason"]!.GetValue<string>() == "PARENT_STATE_UNKNOWN");
+        Assert.Empty(blocked.Data["retry_candidates"]!.AsArray());
+    }
+
+    [Fact]
+    public async Task BAT09_ApprovedChildPreconditionChangeMidBatch_IsRefusedBeforeDispatch()
+    {
+        using var harness = new ControllerHarness();
+        const string pluginUid = "946051208E29496E804F64A825C8A047";
+        harness.Driver.DriverPluginCatalog =
+        [
+            new JsonObject { ["uid"] = pluginUid, ["name"] = "StudioEQ", ["vendor"] = "Steinberg" }
+        ];
+        var channel = harness.Driver.AddChannel("Bus");
+        harness.Driver.Select(channel);
+        var handle = await harness.HandleForAsync(channel);
+        harness.Driver.SlotUid = "slot-before-batch";
+        var request = new JsonObject
+        {
+            ["operations"] = new JsonArray(
+                Op("vol", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handle, ["parameter"] = "volume", ["value"] = 0.2
+                }),
+                Op("assign", "plugin", new JsonObject
+                {
+                    ["action"] = "assign", ["target_scope"] = "selected", ["object_id"] = 7, ["plugin_uid"] = pluginUid
+                }))
+        };
+        var proposal = await harness.SendAsync("batch", (JsonObject)request.DeepClone());
+        Assert.Equal(ResultStatus.RequiresConfirmation, proposal.Status);
+        Assert.Empty(harness.Driver.Writes);
+        harness.Driver.BeforeWrite = (operation, _) =>
+        {
+            if (operation == "mixer.set") harness.Driver.SlotUid = "slot-during-batch";
+        };
+
+        var commit = await harness.SendAsync("batch", (JsonObject)request.DeepClone(),
+            proposal.Data!["confirmation_id"]!.GetValue<string>());
+
+        Assert.Equal(ResultStatus.Error, commit.Status);
+        Assert.Equal(ErrorCodes.TargetChanged, commit.Error!.Code);
+        Assert.Equal(ExecutionState.PartiallyApplied, commit.ExecutionState);
+        Assert.Equal("partially_applied", commit.Data!["outcome"]!.GetValue<string>());
+        Assert.Equal("context_changed", commit.Data["stop_reason"]!.GetValue<string>());
+        Assert.Equal(1, harness.Driver.WriteCount("mixer.set"));
+        Assert.Equal(0, harness.Driver.WriteCount("plugin.set"));
+        Assert.Equal("slot-during-batch", harness.Driver.SlotUid);
+        var child = commit.Data["responses"]!.AsArray().Last()!.AsObject();
+        Assert.Equal("assign", child["id"]!.GetValue<string>());
+        Assert.Equal(ErrorCodes.TargetChanged, child["response"]!["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task BAT10_RiskEscalationMidBatch_IsRefusedBeforeDispatch()
+    {
+        using var harness = new ControllerHarness();
+        var channel = harness.Driver.AddChannel("Risk");
+        var handle = await harness.HandleForAsync(channel);
+        harness.Driver.BeforeWrite = (operation, _) =>
+        {
+            if (operation == "mixer.set") harness.Driver.HostChange("recording", true);
+        };
+        var request = new JsonObject
+        {
+            ["operations"] = new JsonArray(
+                Op("vol", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handle, ["parameter"] = "volume", ["value"] = 0.2
+                }),
+                Op("stop", "transport", new JsonObject { ["action"] = "stop" }))
+        };
+
+        var response = await harness.SendAsync("batch", request);
+
+        Assert.Equal(ResultStatus.Error, response.Status);
+        Assert.Equal(ErrorCodes.TargetChanged, response.Error!.Code);
+        Assert.Equal(ExecutionState.PartiallyApplied, response.ExecutionState);
+        Assert.Equal("partially_applied", response.Data!["outcome"]!.GetValue<string>());
+        Assert.Equal("context_changed", response.Data["stop_reason"]!.GetValue<string>());
+        Assert.Equal(1, harness.Driver.WriteCount("mixer.set"));
+        Assert.Equal(0, harness.Driver.WriteCount("transport.set"));
+        Assert.True(harness.Driver.State["recording"]!.GetValue<bool>());
+        var child = response.Data["responses"]!.AsArray().Last()!.AsObject();
+        Assert.Equal("stop", child["id"]!.GetValue<string>());
+        Assert.Equal(ErrorCodes.TargetChanged, child["response"]!["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task BAT11_ResumePlan_AfterTransientFailure_IsAnExecutableRewrittenBatch()
+    {
+        using var harness = new ControllerHarness();
+        var channelA = harness.Driver.AddChannel("A");
+        var channelB = harness.Driver.AddChannel("B");
+        var handleA = await harness.HandleForAsync(channelA);
+        var handleB = await harness.HandleForAsync(channelB);
+        var failFirstAttempt = true;
+        harness.Driver.BeforeWrite = (operation, arguments) =>
+        {
+            if (operation == "mixer.set" && failFirstAttempt
+                && arguments["target"]?["unique_id"]?.GetValue<string>() == channelB.UniqueId)
+            {
+                failFirstAttempt = false;
+                channelB.Locked = true; // refuse B before applying it
+            }
+        };
+        var id = Guid.NewGuid().ToString();
+        var request = new JsonObject
+        {
+            ["operations"] = new JsonArray(
+                Op("a", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handleA, ["parameter"] = "volume", ["value"] = 0.1
+                }, []),
+                Op("b", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handleB, ["parameter"] = "volume", ["value"] = 0.2
+                }, ["a"]),
+                Op("c", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handleB, ["parameter"] = "pan", ["value"] = 0.3
+                }, ["b"]))
+        };
+
+        var first = await harness.SendAsync("batch", request, operationId: id);
+        Assert.Equal(ResultStatus.Error, first.Status);
+        Assert.Equal(ExecutionState.PartiallyApplied, first.ExecutionState);
+        Assert.Equal(2, harness.Driver.WriteCount("mixer.set")); // A applied; B was refused before mutation
+        Assert.Equal(0.1, channelA.Parameters["volume"], 6);
+
+        var resume = await harness.SendAsync("batch", new JsonObject { ["resume_operation_id"] = id });
+        Assert.Equal(ResultStatus.Ok, resume.Status);
+        var next = resume.Data!["next_operations"]!.AsArray();
+        Assert.Equal(2, next.Count);
+        Assert.Equal("b", next[0]!["id"]!.GetValue<string>());
+        Assert.Equal("mixer", next[0]!["operation"]!.GetValue<string>());
+        Assert.Empty(next[0]!["depends_on"]!.AsArray());
+        Assert.Equal("c", next[1]!["id"]!.GetValue<string>());
+        Assert.Equal(new[] { "b" }, next[1]!["depends_on"]!.AsArray().Select(item => item!.GetValue<string>()).ToArray());
+        Assert.DoesNotContain("\"a\"", next.ToJsonString(), StringComparison.Ordinal);
+        Assert.Equal(next.ToJsonString(), resume.Data["remaining_children"]!.ToJsonString());
+        Assert.Equal(new[] { "a" }, resume.Data["completed_children"]!.AsArray().Select(item => item!.GetValue<string>()).ToArray());
+        Assert.Empty(resume.Data["blocked_children"]!.AsArray());
+        Assert.Empty(resume.Data["retry_candidates"]!.AsArray());
+        Assert.Contains("new batch", resume.Data["instructions"]!.GetValue<string>());
+
+        channelB.Locked = false;
+        var resumed = await harness.SendAsync("batch", new JsonObject
+        {
+            ["operations"] = resume.Data["next_operations"]!.DeepClone()
+        });
+        Assert.Equal(ResultStatus.Ok, resumed.Status);
+        Assert.Equal(ExecutionState.Applied, resumed.ExecutionState);
+        Assert.Equal(0.2, channelB.Parameters["volume"], 6);
+        Assert.Equal(0.3, channelB.Parameters["pan"], 6);
+        Assert.Equal(new[] { "b", "c" }, resumed.Data!["responses"]!.AsArray().Select(item => item!["id"]!.GetValue<string>()).ToArray());
+    }
+
+    [Fact]
+    public async Task BAT12_ResumePlan_BlocksKnownAppliedUnverifiedChild_AndItsDependent()
+    {
+        using var harness = new ControllerHarness();
+        var channel = harness.Driver.AddChannel("Applied");
+        var handle = await harness.HandleForAsync(channel);
+        harness.Driver.Override = (operation, arguments) => operation == "mixer.set" && arguments["display_value"] is not null
+            ? new CubaseCompleteMcp.Broker.DriverReply(true, new JsonObject
+            {
+                ["mutation_sent"] = true, ["before"] = 0.5, ["after"] = 0.6,
+                ["requested_display_value"] = "-3 dB", ["parameter_tag"] = 0
+            }, null, false, 5, true, harness.Driver.Epoch)
+            : null;
+        var id = Guid.NewGuid().ToString();
+        var response = await harness.SendAsync("batch", new JsonObject
+        {
+            ["operations"] = new JsonArray(
+                Op("unverified", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handle, ["parameter"] = "volume", ["display_value"] = "-3 dB"
+                }, []),
+                Op("dependent", "mixer", new JsonObject
+                {
+                    ["action"] = "set", ["target_handle"] = handle, ["parameter"] = "pan", ["value"] = 0.2
+                }, ["unverified"]))
+        }, operationId: id);
+        Assert.Equal(ResultStatus.Unverified, response.Status);
+        Assert.Equal(ExecutionState.Applied, response.ExecutionState);
+
+        var resume = await harness.SendAsync("batch", new JsonObject { ["resume_operation_id"] = id });
+        Assert.Empty(resume.Data!["next_operations"]!.AsArray());
+        Assert.Contains(resume.Data["blocked_children"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "unverified"
+            && item["reason"]!.GetValue<string>() == "APPLIED_NOT_VERIFIED");
+        Assert.Contains(resume.Data["retry_candidates"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "dependent"
+            && item["unresolved_dependencies"]!.AsArray().Any(dep => dep!.GetValue<string>() == "unverified"));
+        Assert.Contains("not retryable", resume.Data["instructions"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task BAT13_ResumePlan_RefusesLegacyPersistedPlanWithoutDependencyMetadata()
+    {
+        using var harness = new ControllerHarness();
+        var id = Guid.NewGuid().ToString();
+        var legacyPlan = new JsonObject
+        {
+            ["children"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "legacy", ["operation"] = "mixer.set",
+                ["arguments"] = new JsonObject { ["action"] = "set", ["parameter"] = "volume", ["value"] = 0.1 }
+                // Pre-fix journal entries omitted depends_on entirely; identity as [] would be unsafe.
+            })
+        };
+        harness.Journal.Begin("session-a", id, "legacy-plan", "batch.run", legacyPlan, false);
+
+        var resume = await harness.SendAsync("batch", new JsonObject { ["resume_operation_id"] = id });
+
+        Assert.Empty(resume.Data!["next_operations"]!.AsArray());
+        Assert.Empty(resume.Data["remaining_children"]!.AsArray());
+        Assert.Contains(resume.Data["blocked_children"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "legacy"
+            && item["reason"]!.GetValue<string>() == "MISSING_DEPENDENCY_METADATA_REPLAN_REQUIRED");
+    }
+
+    [Fact]
+    public async Task BAT14_ResumePlan_BlocksPersistedInFlightChildAndParentDispatchingWork()
+    {
+        using var harness = new ControllerHarness();
+        var id = Guid.NewGuid().ToString();
+        var plan = new JsonObject
+        {
+            ["children"] = new JsonArray(
+                new JsonObject
+                {
+                    ["id"] = "local", ["operation"] = "midi.compose.add_track", ["operation_family"] = "midi.compose",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["action"] = "add_track", ["document_id"] = "midi-test", ["name"] = "In flight"
+                    },
+                    ["depends_on"] = new JsonArray()
+                },
+                new JsonObject
+                {
+                    ["id"] = "tail", ["operation"] = "transport.set", ["operation_family"] = "transport",
+                    ["arguments"] = new JsonObject { ["action"] = "play" },
+                    ["depends_on"] = new JsonArray()
+                })
+        };
+        var begun = harness.Journal.Begin("session-a", id, "in-flight-plan", "batch.run", plan, false);
+        var dispatching = harness.Journal.MarkDispatching(begun.Entry);
+        harness.Journal.UpdateChildren(dispatching, new JsonArray(new JsonObject
+        {
+            ["id"] = "local", ["index"] = 0, ["operation"] = "midi.compose.add_track",
+            ["effect_kind"] = "document", ["state"] = JournalState.Dispatching, ["in_flight"] = true,
+            ["execution_state"] = null, ["mutation_sent"] = false, ["host_dispatched"] = false, ["response"] = null
+        }));
+
+        var resume = await harness.SendAsync("batch", new JsonObject { ["resume_operation_id"] = id });
+
+        Assert.Equal(JournalState.Dispatching, resume.Data!["journal_state"]!.GetValue<string>());
+        Assert.Empty(resume.Data["next_operations"]!.AsArray());
+        Assert.Empty(resume.Data["remaining_children"]!.AsArray());
+        Assert.Empty(resume.Data["retry_candidates"]!.AsArray());
+        Assert.Contains(resume.Data["blocked_by_unknown_children"]!.AsArray(),
+            item => item!.GetValue<string>() == "local");
+        Assert.Contains(resume.Data["blocked_children"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "local"
+            && item["reason"]!.GetValue<string>() == "OUTCOME_UNKNOWN"
+            && item["in_flight"]!.GetValue<bool>());
+        Assert.Contains(resume.Data["blocked_children"]!.AsArray(), item =>
+            item!["id"]!.GetValue<string>() == "tail"
+            && item["reason"]!.GetValue<string>() == "PARENT_STATE_DISPATCHING");
     }
 
     [Fact]

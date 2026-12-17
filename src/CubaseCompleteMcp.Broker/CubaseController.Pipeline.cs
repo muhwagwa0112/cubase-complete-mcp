@@ -172,10 +172,15 @@ public sealed partial class CubaseController
             var hash = plan.Hash(operation);
             if (batchChild is not null)
             {
-                if (batchChild.ApprovedTargetsHash is not null
-                    && !string.Equals(batchChild.ApprovedTargetsHash, plan.TargetsHash(), StringComparison.Ordinal))
+                if (batchChild.ApprovedPlanHash is null)
                     return NotStarted(request, ErrorCodes.TargetChanged,
-                        "This batch operation's target changed after the batch was planned. Nothing was sent for it.");
+                        "This host operation has no approved child plan. Nothing was sent for it.");
+                if (!string.Equals(batchChild.ApprovedPlanHash, hash, StringComparison.Ordinal))
+                    return NotStarted(request, PlanMismatchCode(batchChild.ApprovedPlan, plan.ToJson(operation)),
+                        "This batch operation's target, file or preconditions changed after it was planned. Nothing was sent for it; re-plan that operation.");
+                if (batchChild.ApprovedRisk is { } approvedRisk && plan.Risk != approvedRisk)
+                    return NotStarted(request, ErrorCodes.TargetChanged,
+                        $"This batch operation's risk changed from {approvedRisk} to {plan.Risk} after it was planned. Nothing was sent; request a new plan with the current conditions.");
             }
             else if (proposal is not null && !string.Equals(proposal.PlanHash, hash, StringComparison.Ordinal))
             {

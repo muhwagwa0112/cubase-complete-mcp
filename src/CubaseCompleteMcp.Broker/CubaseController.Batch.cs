@@ -9,11 +9,15 @@ namespace CubaseCompleteMcp.Broker;
 
 public sealed partial class CubaseController
 {
+    private sealed record BatchChildApproval(string PlanHash, RiskLevel Risk, JsonNode Plan);
+
     /// <summary>Per-child execution context inside a batch that already holds the lease and the approval.</summary>
-    private sealed class BatchChildContext(string operationId, string? approvedTargetsHash, Func<bool> onFirstDispatch)
+    private sealed class BatchChildContext(string operationId, BatchChildApproval? approval, Func<bool> onFirstDispatch)
     {
         public string OperationId { get; } = operationId;
-        public string? ApprovedTargetsHash { get; } = approvedTargetsHash;
+        public string? ApprovedPlanHash => approval?.PlanHash;
+        public RiskLevel? ApprovedRisk => approval?.Risk;
+        public JsonNode? ApprovedPlan => approval?.Plan;
         public bool Dispatched { get; private set; }
 
         public bool MarkDispatched()
@@ -32,15 +36,20 @@ public sealed partial class CubaseController
         return new Guid(bytes, bigEndian: true).ToString();
     }
 
-    private async Task<(JsonObject Json, Dictionary<string, string> TargetHashes, RiskLevel Risk)> PlanBatchChildrenAsync(
+    private async Task<(JsonObject Json, Dictionary<string, BatchChildApproval> HostApprovals, RiskLevel Risk)> PlanBatchChildrenAsync(
         BatchPlan batch, string session, string operationId, CancellationToken cancellationToken)
     {
         var children = new JsonArray();
-        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var approvals = new Dictionary<string, BatchChildApproval>(StringComparer.Ordinal);
         var risk = batch.Risk;
         foreach (var child in batch.Children)
         {
-            var entry = new JsonObject { ["id"] = child.Id, ["operation"] = child.Operation.Key, ["arguments"] = child.Operation.Arguments.DeepClone() };
+            var entry = new JsonObject
+            {
+                ["id"] = child.Id, ["operation"] = child.Operation.Key, ["operation_family"] = child.Operation.Family,
+                ["arguments"] = child.Operation.Arguments.DeepClone(),
+                ["depends_on"] = new JsonArray(child.DependsOn.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray())
+            };
             if (child.Operation.IsHostMutation)
             {
                 HostPlan plan;
@@ -53,7 +62,7 @@ public sealed partial class CubaseController
                     throw new PlanException(error.Code, $"operations[{child.Index}] ({child.Id}): {error.Message}");
                 }
                 if (plan.Risk == RiskLevel.Confirm) risk = RiskLevel.Confirm;
-                hashes[child.Id] = plan.TargetsHash();
+                approvals[child.Id] = new BatchChildApproval(plan.Hash(child.Operation), plan.Risk, plan.ToJson(child.Operation));
                 entry["risk"] = plan.Risk.ToString();
                 entry["impact"] = plan.Impact;
                 entry["targets"] = plan.Targets.DeepClone();
@@ -68,7 +77,7 @@ public sealed partial class CubaseController
         }
         var json = batch.ToJson();
         json["children"] = children;
-        return (json, hashes, risk);
+        return (json, approvals, risk);
     }
 
     private async Task<BrokerResponse> BatchAsync(BrokerRequest request, string session, CancellationToken cancellationToken)
@@ -174,7 +183,7 @@ public sealed partial class CubaseController
                 var childOperationId = ChildOperationId(operationId, child.Id);
                 var childRequest = new BrokerRequest($"{request.Id}:{child.Id}", child.OperationName, child.Operation.Arguments,
                     null, session, request.ClientProtocolVersion, request.ClientReleaseId, childOperationId);
-                var childContext = new BatchChildContext(childOperationId, inner.TargetHashes.GetValueOrDefault(child.Id), FirstDispatch);
+                var childContext = new BatchChildContext(childOperationId, inner.HostApprovals.GetValueOrDefault(child.Id), FirstDispatch);
                 var effectKind = EffectKind(child.Operation);
                 var hasEffect = child.Operation.Scope is OperationScope.Host or OperationScope.Document;
                 var responseIndex = responses.Count;
@@ -309,26 +318,195 @@ public sealed partial class CubaseController
         if (entry is null) return NotStarted(request, "OPERATION_NOT_FOUND", "No batch with this operation_id is recorded for this client session.");
         var planned = (entry.ResolvedTargets?["children"] as JsonArray ?? []).OfType<JsonObject>().ToArray();
         var done = (entry.Children as JsonArray ?? []).OfType<JsonObject>().ToArray();
-        var unknown = done.Where(child => child["execution_state"]?.GetValue<string>() == ExecutionState.Unknown)
-            .Select(child => child["id"]?.GetValue<string>()).ToArray();
-        var finished = done.Where(child => child["execution_state"]?.GetValue<string>() is ExecutionState.Applied or ExecutionState.NotApplied
-                && child["response"]?["status"]?.GetValue<string>() == nameof(ResultStatus.Ok))
-            .Select(child => child["id"]?.GetValue<string>()).ToHashSet();
-        var attempted = done.Select(child => child["id"]?.GetValue<string>()).ToHashSet();
-        var remaining = planned.Where(child => !attempted.Contains(child["id"]?.GetValue<string>()))
-            .Select(child => (JsonNode?)child.DeepClone()).ToArray();
+        var doneById = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        foreach (var child in done)
+        {
+            if (child["id"]?.GetValue<string>() is { Length: > 0 } childId) doneById[childId] = child;
+        }
+
+        static string? ChildState(JsonObject? child) =>
+            child?["execution_state"] is JsonValue value && value.TryGetValue<string>(out var state) ? state : null;
+
+        static string? ChildStatus(JsonObject? child) =>
+            child?["response"]?["status"] is JsonValue value && value.TryGetValue<string>(out var status) ? status : null;
+
+        static bool ChildInFlight(JsonObject? child) =>
+            child?["in_flight"] is JsonValue value && value.TryGetValue<bool>(out var inFlight) && inFlight;
+
+        static string? ChildErrorCode(JsonObject? child)
+        {
+            if (child?["error_code"] is JsonValue own && own.TryGetValue<string>(out var code)
+                && !string.IsNullOrWhiteSpace(code)) return code;
+            return child?["response"]?["error"]?["code"] is JsonValue nested
+                && nested.TryGetValue<string>(out var responseCode) ? responseCode : null;
+        }
+
+        static string[] Dependencies(JsonObject child) =>
+            (child["depends_on"] as JsonArray ?? []).OfType<JsonValue>()
+                .Select(value => value.GetValue<string>()).ToArray();
+
+        static JsonArray StringArray(IEnumerable<string> values) =>
+            new(values.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+
+        var completed = new List<string>();
+        var completedSet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var child in planned)
+        {
+            var childId = child["id"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(childId)) continue;
+            var previous = doneById.GetValueOrDefault(childId);
+            var state = ChildState(previous);
+            // Status Ok is the same predicate the live batch uses for dependencies, so a verified read or
+            // no-op is a satisfied dependency just like an applied write.
+            if (ChildStatus(previous) == nameof(ResultStatus.Ok)
+                && state is not (ExecutionState.Unknown or ExecutionState.PartiallyApplied))
+            {
+                completed.Add(childId);
+                completedSet.Add(childId);
+            }
+        }
+
+        var unknown = new List<string>();
+        var nextOperations = new JsonArray();
+        var retryCandidates = new JsonArray();
+        var blocked = new JsonArray();
+        var allowed = new HashSet<string>(completedSet, StringComparer.Ordinal);
+        var parentOutcomeUnknown = entry.State is JournalState.Dispatching or JournalState.Unknown;
+        foreach (var child in planned)
+        {
+            var childId = child["id"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(childId) || completedSet.Contains(childId)) continue;
+            var previous = doneById.GetValueOrDefault(childId);
+            var state = ChildState(previous);
+            var status = ChildStatus(previous);
+            var detail = new JsonObject
+            {
+                ["id"] = childId, ["operation"] = child["operation"]?.DeepClone(),
+                ["execution_state"] = state, ["status"] = status, ["error_code"] = ChildErrorCode(previous)
+            };
+            if (ChildInFlight(previous) || state == JournalState.Dispatching)
+            {
+                unknown.Add(childId);
+                detail["reason"] = "OUTCOME_UNKNOWN";
+                detail["in_flight"] = true;
+                blocked.Add(detail);
+                continue;
+            }
+            if (state == ExecutionState.Unknown)
+            {
+                unknown.Add(childId);
+                detail["reason"] = "OUTCOME_UNKNOWN";
+                blocked.Add(detail);
+                continue;
+            }
+            if (state is ExecutionState.Applied or ExecutionState.PartiallyApplied)
+            {
+                detail["reason"] = "APPLIED_NOT_VERIFIED";
+                blocked.Add(detail);
+                continue;
+            }
+            if (ContainsRedactedPlanValue(child["arguments"]))
+            {
+                detail["reason"] = "REDACTED_ARGUMENTS_REPLAN_REQUIRED";
+                blocked.Add(detail);
+                continue;
+            }
+            if (child["depends_on"] is not JsonArray)
+            {
+                // Journal entries written before dependency metadata was persisted cannot prove that this
+                // operation is independent. Never turn that missing evidence into an executable next batch.
+                detail["reason"] = "MISSING_DEPENDENCY_METADATA_REPLAN_REQUIRED";
+                blocked.Add(detail);
+                continue;
+            }
+            if (parentOutcomeUnknown)
+            {
+                detail["reason"] = entry.State == JournalState.Dispatching
+                    ? "PARENT_STATE_DISPATCHING" : "PARENT_STATE_UNKNOWN";
+                blocked.Add(detail);
+                continue;
+            }
+
+            var dependencies = Dependencies(child);
+            var unresolved = dependencies.Where(dependency => !allowed.Contains(dependency)).ToArray();
+            if (unresolved.Length > 0)
+            {
+                detail["reason"] = "DEPENDENCY_NOT_VERIFIED";
+                detail["depends_on"] = StringArray(dependencies);
+                detail["unresolved_dependencies"] = StringArray(unresolved);
+                retryCandidates.Add(detail);
+                continue;
+            }
+
+            var rewrittenDependencies = dependencies.Where(dependency => !completedSet.Contains(dependency)).ToArray();
+            var next = new JsonObject
+            {
+                ["id"] = childId,
+                ["operation"] = PlannedOperationFamily(child),
+                ["arguments"] = child["arguments"]?.DeepClone() ?? new JsonObject(),
+                ["depends_on"] = StringArray(rewrittenDependencies)
+            };
+            nextOperations.Add(next);
+            allowed.Add(childId);
+        }
+
+        string instructions;
+        if (nextOperations.Count > 0)
+        {
+            instructions = (unknown.Count > 0 || blocked.Count > 0)
+                ? "Inspect blocked_children before continuing. To run only the safe remaining work, submit next_operations as the operations array of a new batch with a new operation_id. Their depends_on lists reference only completed-dependency-free ids included in next_operations. No unknown or already-applied-unverified child is included."
+                : "Submit next_operations as the operations array of a new batch with a new operation_id. Completed dependencies have been removed; depends_on references only ids included in next_operations. Completed children are not repeated.";
+        }
+        else if (unknown.Count > 0)
+        {
+            instructions = "No child can be scheduled safely: at least one child has an unknown outcome. Inspect Cubase and the entries in blocked_children before planning anything else.";
+        }
+        else if (blocked.Count > 0)
+        {
+            instructions = "No child can be scheduled safely. Inspect blocked_children and re-plan the affected operations; already-applied-unverified children are not retryable.";
+        }
+        else if (retryCandidates.Count > 0)
+        {
+            instructions = "No child is currently runnable because its dependencies are unresolved. Resolve retry_candidates by re-planning the underlying operations after inspecting their current state.";
+        }
+        else
+        {
+            instructions = "No child remains; the recorded batch is complete.";
+        }
+        var nextCopy = (JsonArray)nextOperations.DeepClone();
         var data = new JsonObject
         {
             ["batch_operation_id"] = entry.OperationId,
             ["journal_state"] = entry.State,
             ["resume_supported"] = false,
-            ["blocked_by_unknown_children"] = new JsonArray(unknown.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()),
-            ["completed_children"] = new JsonArray(finished.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()),
-            ["remaining_children"] = new JsonArray(remaining),
-            ["instructions"] = unknown.Length > 0
-                ? "At least one child has an unknown outcome. Inspect Cubase before planning anything else; the remaining children cannot be resumed automatically."
-                : "Submit the remaining children as a new batch with a new operation_id. Completed children are never re-run by the journal."
+            ["blocked_by_unknown_children"] = StringArray(unknown),
+            ["blocked_children"] = blocked,
+            ["retry_candidates"] = retryCandidates,
+            ["completed_children"] = StringArray(completed),
+            ["next_operations"] = nextOperations,
+            ["remaining_children"] = nextCopy,
+            ["remaining_children_note"] = "Deprecated compatibility alias of next_operations; the old unattempted list could contain invalid depends_on references.",
+            ["instructions"] = instructions
         };
         return BrokerResponse.Success(request.Id, data, "execution_journal", true, executionState: ExecutionState.NotApplicable);
     }
+
+    private static string? PlannedOperationFamily(JsonObject child)
+    {
+        if (child["operation_family"] is JsonValue familyValue && familyValue.TryGetValue<string>(out var family))
+            return family;
+        if (child["operation"] is not JsonValue keyValue || !keyValue.TryGetValue<string>(out var key)) return null;
+        var separator = key.LastIndexOf('.');
+        return separator > 0 ? key[..separator] : key;
+    }
+
+    private static bool ContainsRedactedPlanValue(JsonNode? node) => node switch
+    {
+        JsonObject obj => obj.Any(pair => ContainsRedactedPlanValue(pair.Value)),
+        JsonArray array => array.Any(ContainsRedactedPlanValue),
+        JsonValue value when value.TryGetValue<string>(out var text) =>
+            (text.StartsWith("<path:", StringComparison.Ordinal) && text.EndsWith(">", StringComparison.Ordinal))
+            || (text.Length == 513 && text.EndsWith('…')),
+        _ => false
+    };
 }
