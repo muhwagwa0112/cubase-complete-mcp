@@ -68,6 +68,11 @@ public sealed class WindowsLoopMidiEnvironment : ILoopMidiEnvironment
 
 public sealed class LoopMidiRuntime
 {
+    private static readonly HashSet<string> AutostartFailureResults = new(StringComparer.Ordinal)
+    {
+        "invalid_executable", "loopmidi_start_failed", "autostart_disabled", "autostart_cooldown", "ports_timeout"
+    };
+
     public const string ExecutablePath = @"C:\Program Files (x86)\Tobias Erichsen\loopMIDI\loopMIDI.exe";
     private static readonly TimeSpan RetryCooldown = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PortWait = TimeSpan.FromSeconds(8);
@@ -161,8 +166,11 @@ public sealed class LoopMidiRuntime
         var installed = _environment.FileExists(ExecutablePath);
         var running = _environment.IsProcessRunning();
         var portsAvailable = HasRequiredPorts(ports);
+        var autostartFailure = !portsAvailable && previous is not null
+            && AutostartFailureResults.Contains(previous.AutostartResult);
         var result = portsAvailable
             ? (previous?.StartedByBroker == true ? "started_ports_ready" : "ready_existing")
+            : autostartFailure ? previous!.AutostartResult
             : !installed ? "loopmidi_missing"
             : running ? "process_running_ports_missing"
             : "process_not_running_ports_missing";

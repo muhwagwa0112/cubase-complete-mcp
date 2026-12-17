@@ -69,6 +69,28 @@ public sealed class LoopMidiInspectionTests
         Assert.Equal(0, environment.StartCount);
     }
 
+    [Fact]
+    public void Inspect_PreservesAnAutostartFailureUntilPortsBecomeAvailable()
+    {
+        var environment = new InspectEnvironment { Running = false };
+        var runtime = new LoopMidiRuntime(environment, TimeSpan.Zero, TimeSpan.Zero, (_, _) => Task.CompletedTask);
+        var previous = new LoopMidiRuntimeSnapshot(
+            true, false, false, "invalid_executable", [CubaseConstants.InputPortName], [], false, false);
+
+        var failed = runtime.Inspect(() => [], previous);
+        Assert.Equal("invalid_executable", failed.AutostartResult);
+        Assert.False(failed.PortsAvailable);
+
+        var ports = new[]
+        {
+            new MidiPortSnapshot(1, CubaseConstants.OutputPortName, true),
+            new MidiPortSnapshot(2, CubaseConstants.InputPortName, false)
+        };
+        var ready = runtime.Inspect(() => ports, failed);
+        Assert.Equal("ready_existing", ready.AutostartResult);
+        Assert.True(ready.PortsAvailable);
+    }
+
     private sealed class InspectEnvironment : ILoopMidiEnvironment
     {
         public bool Running { get; set; }
