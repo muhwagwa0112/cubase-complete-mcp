@@ -16,6 +16,7 @@ namespace CubaseCompleteMcp.Server;
 public sealed class CubaseTools(BrokerClient broker)
 {
     private const string TargetHelp = " Target a channel with exactly one of target_handle (from cubase_track action=list), bank_index (0-63 MixConsole bank slot, resolved to a handle), or target_scope=\"selected\" (pinned to the track selected at planning time).";
+    private const string MidiActionValues = "list_documents, create_document, get_document, delete_document, add_track, remove_track, rename_track, create_part, remove_part, add_notes, add_chords, add_drum_pattern, add_cc, add_pitch_bend, add_channel_pressure, add_poly_pressure, add_program_change, add_tempo, add_time_signature, add_key_signature, add_marker, add_lyrics, add_events, quantize, transpose, humanize, replace_range, render_file, export_file, inspect_file, import_file, compare_file, import_to_cubase";
 
     [McpServerTool(Name = "cubase_status", ReadOnly = true, Destructive = false, OpenWorld = false)]
     [Description("Return Cubase, broker, MIDI driver (contract version, build ID, epoch, API feature flags), loopMIDI and command-catalog availability.")]
@@ -90,11 +91,11 @@ public sealed class CubaseTools(BrokerClient broker)
             ("include_parameters", include_parameters)), null, operation_id, cancellationToken);
 
     [McpServerTool(Name = "cubase_midi", ReadOnly = false, Destructive = true, OpenWorld = false)]
-    [Description("Session-scoped MIDI compositions (tracks, parts, notes, chords, drums, CC, pitch bend, pressure, program/tempo/signature/text events, transforms, SMF import/export). compare_file compares a document with a MIDI file exported from Cubase (content_roundtrip_verified). import_to_cubase imports new tracks named '<name> [CBMCP-xxxxxxxx]' so pre-existing tracks can never be mistaken for the result; the best level observable through MIDI Remote is targets_observed, reported Unverified with IMPORT_CAUSALITY_UNPROVEN until content is compared. stop_transport=true is required (with confirmation) when Cubase is playing or recording.")]
-    public Task<JsonNode> Midi(string action = "list_documents", string? document_id = null,
+    [Description("Session-scoped MIDI compositions (tracks, parts, notes, chords, drums, CC, pitch bend, pressure, program/tempo/signature/text events, transforms, SMF import/export). Use the top-level fields for action, document_id, track_id, part_id, name, path, stop_transport, accept_import_options, operation_id, confirmation_id and options. Put action-specific fields (for example events, overwrite, grid_ticks, strength, semitones, start_tick, end_tick, ppq and tempo_bpm) in the options JSON object; they are not separate top-level tool arguments. A common field may also be supplied in options, but a non-null top-level value overrides the same-named options field. action may be top-level or options.action; when both are present the top-level action wins. compare_file compares a document with a MIDI file exported from Cubase (content_roundtrip_verified). import_to_cubase imports new tracks named '<name> [CBMCP-xxxxxxxx]' so pre-existing tracks can never be mistaken for the result; the best level observable through MIDI Remote is targets_observed, reported Unverified with IMPORT_CAUSALITY_UNPROVEN until content is compared. stop_transport=true is required (with confirmation) when Cubase is playing or recording.")]
+    public Task<JsonNode> Midi([Description("Action to perform. Defaults to list_documents when omitted from both action and options. Values: " + MidiActionValues + ".")] string? action = null, string? document_id = null,
         string? track_id = null, string? part_id = null, string? name = null, string? path = null,
         bool? stop_transport = null, bool? accept_import_options = null, string? operation_id = null,
-        string? confirmation_id = null, JsonElement? options = null, CancellationToken cancellationToken = default) =>
+        string? confirmation_id = null, [Description("JSON object of action-specific fields, such as events, overwrite, ppq, tempo_bpm, grid_ticks, strength, semitones, start_tick, end_tick, length_ticks, timing_ticks or seed.")] JsonElement? options = null, CancellationToken cancellationToken = default) =>
         SendAsync("midi.compose", Merge(options, ("action", action), ("document_id", document_id),
             ("track_id", track_id), ("part_id", part_id), ("name", name), ("path", path),
             ("stop_transport", stop_transport), ("accept_import_options", accept_import_options)),

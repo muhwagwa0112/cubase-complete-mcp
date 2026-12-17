@@ -100,6 +100,66 @@ public sealed class McpContractTests
     }
 
     [Fact]
+    public void MIDI01_SchemaExposesOptionsAndDocumentsActionSpecificInputs()
+    {
+        var properties = Properties(nameof(CubaseTools.Midi));
+        Assert.True(properties.TryGetProperty("options", out var options));
+        Assert.Contains("events", options.GetProperty("description").GetString());
+        Assert.False(properties.TryGetProperty("events", out _));
+        var action = properties.GetProperty("action");
+        var description = action.GetProperty("description").GetString();
+        Assert.Contains("list_documents", description);
+        Assert.Contains("create_document", description);
+        Assert.Contains("add_notes", description);
+    }
+
+    [Fact]
+    public async Task MIDI01_OptionsActionAndActionSpecificFieldsReachTheBroker()
+    {
+        using var options = JsonDocument.Parse("""
+            {
+              "action": "add_notes",
+              "document_id": "midi_test",
+              "track_id": "trk_test",
+              "events": [{ "tick": 0, "duration_ticks": 480, "note": 60 }],
+              "overwrite": true
+            }
+            """);
+        var (tools, received) = Tools();
+        await tools.Midi(options: options.RootElement.Clone());
+        var request = Assert.Single(received);
+        Assert.Equal("midi.compose", request.Operation);
+        var arguments = request.Arguments!;
+        Assert.Equal("add_notes", arguments["action"]!.GetValue<string>());
+        Assert.Equal("midi_test", arguments["document_id"]!.GetValue<string>());
+        Assert.Equal("trk_test", arguments["track_id"]!.GetValue<string>());
+        Assert.Equal(60, arguments["events"]!.AsArray()[0]!["note"]!.GetValue<int>());
+        Assert.True(arguments["overwrite"]!.GetValue<bool>());
+        Assert.Null(arguments["options"]);
+    }
+
+    [Fact]
+    public async Task MIDI01_TopLevelFieldsOverrideOptionsAndOmittedActionUsesBrokerDefault()
+    {
+        using var options = JsonDocument.Parse("""
+            { "action": "create_document", "document_id": "midi_options", "name": "From options" }
+            """);
+        var (tools, received) = Tools();
+        await tools.Midi("add_notes", document_id: "midi_top", options: options.RootElement.Clone());
+        var overridden = Assert.Single(received).Arguments!;
+        Assert.Equal("add_notes", overridden["action"]!.GetValue<string>());
+        Assert.Equal("midi_top", overridden["document_id"]!.GetValue<string>());
+        Assert.Equal("From options", overridden["name"]!.GetValue<string>());
+
+        await tools.Midi();
+        var implicitRead = received[1];
+        Assert.False(implicitRead.Arguments!.ContainsKey("action"));
+        var normalized = OperationPlanner.Normalize(implicitRead.Operation, implicitRead.Arguments);
+        Assert.Equal("list_documents", normalized.Action);
+        Assert.Equal(OperationScope.Read, normalized.Scope);
+    }
+
+    [Fact]
     public async Task API01_LegacyTrackIdIsForwardedSoTheBrokerRejectsItInsteadOfIgnoringIt()
     {
         var (tools, received) = Tools();
