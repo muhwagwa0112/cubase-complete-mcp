@@ -31,3 +31,5 @@ Support levels: **implemented** (code exists), **mock_validated** (offline tests
 | Existing .cpr note editing, Note Expression, Expression Maps | — | unsupported | Out of scope |
 
 MIDI Remote API 1.3 features (`canPerform`, extended parameter metadata, plug-in manager) are feature-detected; Cubase 15.0.10 (API 1.2) reports them unavailable without failing driver load, and Cubase 15.0.30 reports them available. API 1.2 compatibility and API 1.3 full-workflow validation are separate profiles.
+
+Cubase version discovery is version-neutral for process and preferences-folder candidates (`Cubase15`/`Cubase16`, `Cubase 15_64`/`Cubase 16_64`), with `CUBASE_COMPLETE_MCP_CUBASE_VERSION` override. This discovery and backup round-trips are unit-tested; Cubase 16 itself has not been run live.

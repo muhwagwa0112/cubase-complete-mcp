@@ -12,11 +12,11 @@
   </a>
 </p>
 
-`Cubase Complete MCP` is a local, Windows-only MCP server for Cubase 15. It exposes a compact set of MCP tools instead of one tool per Key Command and routes all Cubase ownership through a single per-user broker.
+`Cubase Complete MCP` is a local, Windows-only MCP server built and live-validated for Cubase 15. It exposes a compact set of MCP tools instead of one tool per Key Command and routes all Cubase ownership through a single per-user broker. Process/preferences discovery also accepts Cubase 16-style installations as a best-effort candidate, but Cubase 16 is not yet live-validated.
 
 ## Quick start
 
-Requirements: Windows 10/11, Cubase 15 (15.0.30 or later for plug-in tools), the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) and [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html).
+Requirements: Windows 10/11, Cubase 15 (15.0.30 or later for plug-in tools; Cubase 16 discovery is untested), the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) and [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html).
 
 1. Download `cubase-complete-mcp-<version>-windows.zip` from the [latest release](https://github.com/muhwagwa0112/cubase-complete-mcp/releases/latest) and extract it to a permanent folder.
 2. In loopMIDI, create the ports `CubaseMCP To Cubase` and `CubaseMCP From Cubase`.

@@ -48,6 +48,10 @@ new live Cubase acceptance run is still required before treating them as live-va
   queued to the next idle callback, polled up to 45 s and reports `ASSIGNMENT_PENDING` instead of losing the script;
   early time-format reports before activation are retained. The old export-preview hunk was deliberately not taken;
   the stricter strict-OCR contract above remains.
+- Cubase process/preferences discovery is no longer hardcoded to 15: numeric `Cubase <version>_64` preferences
+  folders and `Cubase15`/`Cubase16` process names are resolved, the newest installed candidate is selected unless
+  `CUBASE_COMPLETE_MCP_CUBASE_VERSION` overrides it, and backup/restore uses the selected preferences folder name
+  (legacy 15 backups remain restorable). Cubase 16 is a best-effort candidate only and has not been live-tested.
 
 ## 1.0.0 (2026-10-16)
 
