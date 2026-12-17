@@ -81,7 +81,7 @@ Other event fields:
 | `channel_pressure` | `pressure` 0–127 |
 | `poly_pressure` | `note`, `pressure` |
 | `program_change` | `program` 0–127 |
-| `tempo` | `bpm` 1–1000 |
+| `tempo` | `bpm` 1–1000, and representable as a 24-bit SMF microseconds-per-quarter value (about 3.576–1000 BPM); values below that range are rejected, never rounded down |
 | `time_signature` | `numerator`, power-of-two `denominator` |
 | `key_signature` | `key_sharps_flats` -7–7, optional `minor` |
 | `marker`, `lyric`, `text` | `text` |
@@ -93,7 +93,7 @@ Other event fields:
 - `quantize`: in `options`, `grid_ticks`, optional `strength` 0–1, `swing` -1–1 and `quantize_duration`.
 - `transpose`: in `options`, `semitones`; pitches are clamped to 0–127.
 - `humanize`: in `options`, optional `timing_ticks`, `velocity`, and deterministic `seed`.
-- `replace_range`: in `options`, `start_tick`, `end_tick`, and replacement `events`; requires confirmation because existing events are removed.
+- `replace_range`: in `options`, `start_tick`, `end_tick`, and replacement `events` are all required. Both bounds must be integers in range with `end_tick > start_tick`; a missing or invalid field is rejected before any mutation. There is no implicit whole-target rewrite: to replace everything, pass the whole range explicitly. Empty `events` deletes the range. Requires confirmation because existing events are removed.
 
 Pass `document_id` and `track_id` at the top level. Every transform can target a whole track or one top-level `part_id`, plus an optional tick range supplied in `options`.
 
@@ -101,6 +101,7 @@ Pass `document_id` and `track_id` at the top level. Every transform can target a
 
 - SMF format 0 and 1 with PPQ division are read and written.
 - Notes, overlapping notes, running status, channel events, tempo/signature/key meta events, UTF-8 text, raw meta and SysEx are supported.
+- Same-tick messages are written in a deterministic order: meta events, note-offs, bank select, program change, other channel state, note-ons, then polyphonic pressure. Input order is retained within each group.
 - Maximums: 256 tracks, 1,000,000 events, 64 MiB input file and MIDI tick `0x0fffffff`.
 - Explicit overwrite requires `overwrite=true` inside `options` and the confirmation flow.
 - SMPTE-division MIDI files are rejected because tick transforms require a PPQ grid.
