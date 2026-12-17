@@ -11,8 +11,9 @@ new live Cubase acceptance run is still required before treating them as live-va
   `applied` and a real `applied_count`; `host_dispatched_count` and `local_effect_count` are separate. Local effects
   are journaled in flight before they start, partial effects survive later failure or timeout, confirmed local-only
   batches consume their approval, and same-session `operation_id` replay applies to standalone MIDI document/file
-  writes too. Journal child progress now records in-flight children as unknown after a crash instead of leaving them
-  replayable.
+  writes too. Validation that fails before the first durable local write returns a known error without consuming the
+  approval or recording a false unknown; only failures after that point are uncertain. Journal child progress now
+  records in-flight children as unknown after a crash instead of leaving them replayable.
 - `export_audio` no longer accepts partial/truncated OCR paths or lossy lookalike folding. OCR passes that conflict
   are refused (`EXPORT_SETTINGS_CONFLICT`), incomplete paths return `PATH_UNVERIFIED`, and the final target identity
   is checked again immediately before Perform Audio Export.
