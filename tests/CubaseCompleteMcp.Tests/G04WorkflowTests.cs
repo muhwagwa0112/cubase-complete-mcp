@@ -719,6 +719,12 @@ public sealed class G04WorkflowTests
     [InlineData("Do you want to activate the project?", true)]
     [InlineData("프로젝트를 활성화하시겠습니까?", true)]
     [InlineData("Do you want to save this project?", false)]
+    [InlineData("Do you want to deactivate the project?", false)]
+    [InlineData("Do not activate the project?", false)]
+    [InlineData("The project is already active. Activate it anyway?", false)]
+    [InlineData("Do you want to activate the project without saving?", false)]
+    [InlineData("프로젝트를 비활성화하시겠습니까?", false)]
+    [InlineData("프로젝트를 활성화하지 마시겠습니까?", false)]
     public async Task WFL02_OpenAnswersOnlyTheActivationQuestion(string promptText, bool answered)
     {
         using var harness = new ControllerHarness();

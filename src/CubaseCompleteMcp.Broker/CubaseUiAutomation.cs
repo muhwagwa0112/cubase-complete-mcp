@@ -82,25 +82,33 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         };
     }
 
-    public async Task<JsonObject> OpenMidiImportDialogViaMenuAsync(CancellationToken cancellationToken)
+    public UiDialogBaseline CaptureDialogBaseline()
+    {
+        var handles = new HashSet<IntPtr>();
+        _ = EnumWindows((handle, _) =>
+        {
+            if (IsWindowVisible(handle)) handles.Add(handle);
+            return true;
+        }, IntPtr.Zero);
+        return new UiDialogBaseline(handles);
+    }
+
+    public async Task<JsonObject> OpenMidiImportDialogViaMenuAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         var process = processInspector.Inspect();
         if (!process.Running || process.ProcessId is null)
             throw new InvalidOperationException("Cubase is not running.");
         var target = CreateTarget(process);
         var processId = target.ProcessId;
-        if (HasOpenMidiImportFileDialog())
+        if (FindMidiImportFileDialog(target, baseline) is not null)
             return new JsonObject { ["opened"] = true, ["already_open"] = true, ["path"] = "existing_midi_import_dialog" };
         if (HasOpenFileDialog())
             throw new InvalidOperationException("A non-MIDI Cubase file dialog is already open; close it before importing MIDI.");
-        if (FindMidiImportProjectChoice(target) is not null)
+        if (FindMidiImportProjectChoice(target, baseline) is not null)
             return new JsonObject { ["opened"] = true, ["already_open"] = true, ["path"] = "existing_project_choice" };
 
         var projectWindow = FindProjectWindow(processId)
             ?? throw new InvalidOperationException("Cubase did not expose a visible project window for MIDI import.");
-        var handle = new IntPtr(projectWindow.Current.NativeWindowHandle);
-        if (handle != IntPtr.Zero) _ = SetForegroundWindow(handle);
-
         var file = FindMenuItem(processId, projectWindow, ["file", "파일"])
             ?? throw new InvalidOperationException("Cubase did not expose the File menu through UI Automation.");
         var fileAction = InvokeMenuItem(file);
@@ -121,9 +129,9 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         {
             cancellationToken.ThrowIfCancellationRequested();
             var currentTarget = RefreshTarget(target);
-            if (NativeFileDialog(currentTarget.ProcessId, midiImportOnly: true).Handle != IntPtr.Zero
-                || FindMidiImportFileDialog(currentTarget) is not null
-                || FindMidiImportProjectChoice(currentTarget) is not null)
+            if (NativeFileDialog(currentTarget.ProcessId, midiImportOnly: true, baseline).Handle != IntPtr.Zero
+                || FindMidiImportFileDialog(currentTarget, baseline) is not null
+                || FindMidiImportProjectChoice(currentTarget, baseline) is not null)
             {
                 return new JsonObject
                 {
@@ -136,7 +144,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         throw new InvalidOperationException("Cubase did not show a MIDI import dialog after invoking File > Import > MIDI File.");
     }
 
-    public async Task<JsonObject?> DismissProjectFolderDialogAsync(CancellationToken cancellationToken)
+    public async Task<JsonObject?> DismissProjectFolderDialogAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         var process = processInspector.Inspect();
         if (!process.Running || process.ProcessId is null) return null;
@@ -144,6 +152,9 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var nativeDialog = FindContainedDialogWindow(target, CubaseDialogStage.ProjectFolderChoice);
         if (nativeDialog != IntPtr.Zero)
         {
+            // Only a dialog already visible before this workflow began is stale recovery material. A newer
+            // same-title dialog may belong to the user's current action and must be left alone.
+            if (!baseline.Contains(nativeDialog)) return null;
             if (!PostMessage(nativeDialog, 0x0010, IntPtr.Zero, IntPtr.Zero)) // WM_CLOSE
                 throw new InvalidOperationException("The stale Cubase project-folder dialog could not be closed.");
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
@@ -162,6 +173,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             {
                 try
                 {
+                    if (!baseline.Contains(new IntPtr(window.Current.NativeWindowHandle))) continue;
                     var title = window.Current.Name;
                     var cancel = FindButton(window, ["cancel", "취소"]);
                     var selectFolder = FindButton(window, ["select folder", "폴더 선택"]);
@@ -169,12 +181,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
                         && !titleFragments.Any(fragment =>
                             title.Contains(fragment, StringComparison.OrdinalIgnoreCase)))) continue;
                     var name = cancel.Current.Name;
-                    var rectangle = cancel.Current.BoundingRectangle;
-                    if (!rectangle.IsEmpty && rectangle.Width > 0 && rectangle.Height > 0)
-                        ClickScreenPoint((int)(rectangle.X + rectangle.Width / 2),
-                            (int)(rectangle.Y + rectangle.Height / 2));
-                    else
-                        InvokeButton(cancel);
+                    InvokeButton(cancel);
                     return new JsonObject { ["dialog_title"] = title, ["button"] = name, ["dismissed"] = true };
                 }
                 catch (Exception ex) when (IsUnavailableElement(ex)) { }
@@ -184,7 +191,8 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         return null;
     }
 
-    public async Task<JsonObject> SubmitFileDialogAsync(string absolutePath, CancellationToken cancellationToken)
+    public async Task<JsonObject> SubmitFileDialogAsync(string absolutePath, UiDialogBaseline baseline,
+        CancellationToken cancellationToken)
     {
         if (!Path.IsPathFullyQualified(absolutePath)) throw new ArgumentException("File-dialog path must be absolute.");
         var process = processInspector.Inspect();
@@ -192,14 +200,14 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var target = CreateTarget(process);
         // Native path first: live on Cubase 15.0.10 the common dialog's controls are not usable through UI Automation,
         // while the Win32 file-name field and IDOK button are (see CubaseUiAutomation.Workflows.cs).
-        var native = await SubmitMidiFileDialogNativeAsync(target, absolutePath, cancellationToken).ConfigureAwait(false);
+        var native = await SubmitMidiFileDialogNativeAsync(target, absolutePath, baseline, cancellationToken).ConfigureAwait(false);
         if (native is not null) return native;
         Exception? unavailable = null;
         for (var attempt = 0; attempt < 40; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var currentTarget = RefreshTarget(target);
-            var dialog = FindMidiImportFileDialog(currentTarget);
+            var dialog = FindMidiImportFileDialog(currentTarget, baseline);
             if (dialog is not null)
             {
                 var submissionAttempted = false;
@@ -243,7 +251,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
                         };
                     }
                     var keyboardResult = await TrySubmitFileDialogByKeyboardAsync(
-                        currentTarget, absolutePath, cancellationToken).ConfigureAwait(false);
+                        currentTarget, absolutePath, baseline, cancellationToken).ConfigureAwait(false);
                     if (keyboardResult is not null) return keyboardResult;
                 }
             }
@@ -254,7 +262,8 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             : "Cubase file-dialog elements remained unavailable while the window was changing.", unavailable);
     }
 
-    public async Task<JsonObject?> ChooseExistingProjectForMidiImportAsync(CancellationToken cancellationToken)
+    public async Task<JsonObject?> ChooseExistingProjectForMidiImportAsync(UiDialogBaseline baseline,
+        CancellationToken cancellationToken)
     {
         var process = processInspector.Inspect();
         if (!process.Running || process.ProcessId is null) return null;
@@ -262,7 +271,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         for (var attempt = 0; attempt < 20; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var window = FindMidiImportProjectChoice(RefreshTarget(target));
+            var window = FindMidiImportProjectChoice(RefreshTarget(target), baseline);
             if (window is not null)
             {
                 try
@@ -284,7 +293,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         return null;
     }
 
-    public async Task<JsonObject> WaitForMidiImportStageAsync(int timeoutMilliseconds,
+    public async Task<JsonObject> WaitForMidiImportStageAsync(int timeoutMilliseconds, UiDialogBaseline baseline,
         CancellationToken cancellationToken)
     {
         var process = processInspector.Inspect();
@@ -296,19 +305,19 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         {
             cancellationToken.ThrowIfCancellationRequested();
             var currentTarget = RefreshTarget(target);
-            if (FindMidiImportProjectChoice(currentTarget) is not null)
+            if (FindMidiImportProjectChoice(currentTarget, baseline) is not null)
                 return new JsonObject { ["stage"] = "project_choice", ["elapsed_ms"] = stopwatch.ElapsedMilliseconds };
-            if (NativeFileDialog(currentTarget.ProcessId, midiImportOnly: true).Handle != IntPtr.Zero
-                || FindMidiImportFileDialog(currentTarget) is not null)
+            if (NativeFileDialog(currentTarget.ProcessId, midiImportOnly: true, baseline).Handle != IntPtr.Zero
+                || FindMidiImportFileDialog(currentTarget, baseline) is not null)
                 return new JsonObject { ["stage"] = "midi_file_dialog", ["elapsed_ms"] = stopwatch.ElapsedMilliseconds };
-            if (FindImportOptionsDialog(currentTarget) is not null)
+            if (FindImportOptionsDialog(currentTarget, baseline) is not null)
                 return new JsonObject { ["stage"] = "import_options", ["elapsed_ms"] = stopwatch.ElapsedMilliseconds };
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
         return new JsonObject { ["stage"] = "none", ["elapsed_ms"] = stopwatch.ElapsedMilliseconds };
     }
 
-    public async Task<JsonObject?> AcceptImportOptionsAsync(CancellationToken cancellationToken)
+    public async Task<JsonObject?> AcceptImportOptionsAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         var process = processInspector.Inspect();
         if (!process.Running || process.ProcessId is null) return null;
@@ -316,7 +325,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         for (var attempt = 0; attempt < 30; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var dialog = FindImportOptionsDialog(RefreshTarget(target));
+            var dialog = FindImportOptionsDialog(RefreshTarget(target), baseline);
             if (dialog is not null)
             {
                 var button = FindButton(dialog, ["ok", "확인", "import", "가져오기"]);
@@ -345,6 +354,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var maxElements = Math.Clamp(arguments?["max_elements"]?.GetValue<int>() ?? 500, 1, 2000);
         var includeScreenshot = arguments?["include_screenshot"]?.GetValue<bool>() ?? true;
         var snapshotId = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
+        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(30);
 
         var condition = new PropertyCondition(AutomationElement.ProcessIdProperty, process.ProcessId.Value);
         var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, condition).Cast<AutomationElement>().ToArray();
@@ -360,25 +370,28 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
 
         var remaining = maxElements;
         var windowNodes = new JsonArray();
-        foreach (var window in windows)
+        var bindings = windows.Select(window => ReadWindowBinding(window, process.ProcessId.Value, process.StartTime)).ToArray();
+        for (var index = 0; index < windows.Length; index++)
         {
             if (remaining <= 0)
             {
                 break;
             }
 
-            windowNodes.Add(BuildElement(window, process.ProcessId.Value, snapshotId, clientSessionId, 0, maxDepth, ref remaining));
+            windowNodes.Add(BuildElement(windows[index], process.ProcessId.Value, snapshotId, clientSessionId, 0, maxDepth,
+                ref remaining, bindings[index]));
         }
 
         string? screenshotPath = null;
-        var captureHandle = new IntPtr(windows[0].Current.NativeWindowHandle);
-        NativeRect captureRectangle = default;
-        var hasCaptureTarget = captureHandle != IntPtr.Zero && GetWindowRect(captureHandle, out captureRectangle)
+        var capture = bindings[0];
+        var captureHandle = capture.Handle;
+        var captureRectangle = capture.Rectangle;
+        var hasCaptureTarget = captureHandle != IntPtr.Zero
             && captureRectangle.Right > captureRectangle.Left && captureRectangle.Bottom > captureRectangle.Top;
         if (hasCaptureTarget)
         {
-            _snapshots[snapshotId] = new UiSnapshot(process.ProcessId.Value, snapshotId, clientSessionId,
-                captureHandle, captureRectangle, windows[0].Current.Name, DateTimeOffset.UtcNow.AddSeconds(30));
+            _snapshots[snapshotId] = new UiSnapshot(process.ProcessId.Value, process.StartTime, snapshotId, clientSessionId,
+                capture, expiresAt);
         }
         if (includeScreenshot && hasCaptureTarget)
         {
@@ -389,7 +402,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         return new JsonObject
         {
             ["snapshot_id"] = snapshotId,
-            ["snapshot_expires_at"] = hasCaptureTarget ? DateTimeOffset.UtcNow.AddSeconds(30) : null,
+            ["snapshot_expires_at"] = hasCaptureTarget ? expiresAt : null,
             ["process_id"] = process.ProcessId,
             ["window_count"] = windows.Length,
             ["elements_truncated"] = remaining <= 0,
@@ -399,7 +412,9 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             ["screenshot_path"] = screenshotPath,
             ["capture_window"] = hasCaptureTarget ? new JsonObject
             {
-                ["title"] = windows[0].Current.Name,
+                ["title"] = capture.Title,
+                ["class_name"] = capture.ClassName,
+                ["runtime_id"] = capture.RuntimeId,
                 ["width"] = captureRectangle.Right - captureRectangle.Left,
                 ["height"] = captureRectangle.Bottom - captureRectangle.Top,
                 ["coordinate_space"] = "window_snapshot"
@@ -408,25 +423,25 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         };
     }
 
-    private AutomationElement? FindFileDialog(CubaseWindowTarget target)
+    private AutomationElement? FindFileDialog(CubaseWindowTarget target, UiDialogBaseline? baseline = null)
     {
         // Windows file dialogs are native top-level #32770 windows. Plug-in editors that Cubase opens after loading a
         // plug-in (SteinbergWindowClass, e.g. "01 - <channel>") can host #32770 child panes with an edit field and buttons;
         // their top-level root is not a dialog, so they are not file dialogs.
         var candidates = FindProcessWindowCandidates(target, CubaseDialogStage.FileDialog, [],
             window => ClassName(GetAncestor(new IntPtr(window.Current.NativeWindowHandle), 2 /* GA_ROOT */)) == "#32770"
-                && FindFileNameEdit(window) is not null && FindAcceptButton(window) is not null);
+                && FindFileNameEdit(window) is not null && FindAcceptButton(window) is not null, baseline);
         return candidates.Count == 0 ? null : candidates[^1];
     }
 
-    private AutomationElement? FindMidiImportFileDialog(CubaseWindowTarget target)
+    private AutomationElement? FindMidiImportFileDialog(CubaseWindowTarget target, UiDialogBaseline? baseline = null)
     {
         // Windows common-item dialogs can be owned by Cubase without appearing as a
         // RootElement child for the Cubase process. Resolve the native top-level
         // window first, then bridge back into UI Automation for the editable field
         // and Open button. The native lookup only accepts a window whose GW_OWNER
         // chain reaches the identity-verified Cubase process.
-        var nativeDialog = FindContainedDialogWindow(target, CubaseDialogStage.MidiImportFileDialog);
+        var nativeDialog = FindContainedDialogWindow(target, CubaseDialogStage.MidiImportFileDialog, baseline);
         if (nativeDialog != IntPtr.Zero)
         {
             try
@@ -448,7 +463,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var declaredTitleFragments = WindowOwnershipPolicy.TitleFragmentsFor(CubaseDialogStage.MidiImportFileDialog);
         foreach (var window in FindProcessWindowCandidates(target, CubaseDialogStage.MidiImportFileDialog,
             declaredTitleFragments, candidate => FindFileNameEdit(candidate) is not null
-                && FindMidiImportAcceptButton(candidate) is not null).Reverse())
+                && FindMidiImportAcceptButton(candidate) is not null, baseline).Reverse())
         {
             try
             {
@@ -496,10 +511,10 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         FindButton(dialog, ["open", "열기", "import", "가져오기"]);
 
     private async Task<JsonObject?> TrySubmitFileDialogByKeyboardAsync(
-        CubaseWindowTarget target, string absolutePath, CancellationToken cancellationToken)
+        CubaseWindowTarget target, string absolutePath, UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         AutomationElement? dialog;
-        try { dialog = FindMidiImportFileDialog(target); }
+        try { dialog = FindMidiImportFileDialog(target, baseline); }
         catch (Exception ex) when (IsUnavailableElement(ex)) { return null; }
         if (dialog is null) return null;
 
@@ -516,84 +531,30 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         }
         catch (Exception ex) when (IsUnavailableElement(ex)) { return null; }
 
-        if (edit is not null && button is not null)
+        if (edit is null || button is null) return null;
+        try
         {
-            try
+            var editHandle = new IntPtr(edit.Current.NativeWindowHandle);
+            var buttonHandle = new IntPtr(button.Current.NativeWindowHandle);
+            if (editHandle == IntPtr.Zero || buttonHandle == IntPtr.Zero) return null;
+            var nativeRoot = GetAncestor(editHandle, 2);
+            if (nativeRoot == IntPtr.Zero || GetAncestor(buttonHandle, 2) != nativeRoot || !IsWindow(nativeRoot)) return null;
+            handle = nativeRoot;
+            var full = Path.GetFullPath(absolutePath);
+            _ = SendMessage(editHandle, 0x000C, IntPtr.Zero, full); // WM_SETTEXT
+            if (!string.Equals(WindowText(editHandle), full, StringComparison.Ordinal)) return null;
+            var buttonName = button.Current.Name;
+            _ = SendMessage(buttonHandle, 0x00F5, IntPtr.Zero, IntPtr.Zero); // BM_CLICK
+            var closed = await WaitForFileDialogToCloseAsync(target, handle, dialog, title, cancellationToken).ConfigureAwait(false);
+            return new JsonObject
             {
-                var editHandle = new IntPtr(edit.Current.NativeWindowHandle);
-                var buttonHandle = new IntPtr(button.Current.NativeWindowHandle);
-                var nativeRoot = editHandle != IntPtr.Zero ? GetAncestor(editHandle, 2)
-                    : buttonHandle != IntPtr.Zero ? GetAncestor(buttonHandle, 2) : IntPtr.Zero;
-                if (nativeRoot != IntPtr.Zero) handle = nativeRoot;
-                if (editHandle != IntPtr.Zero && buttonHandle != IntPtr.Zero)
-                {
-                    _ = SendMessage(editHandle, 0x000C, IntPtr.Zero, Path.GetFullPath(absolutePath)); // WM_SETTEXT
-                    _ = SendMessage(buttonHandle, 0x00F5, IntPtr.Zero, IntPtr.Zero); // BM_CLICK
-                    if (await WaitForFileDialogToCloseAsync(target, handle, dialog, title, cancellationToken).ConfigureAwait(false))
-                    {
-                        return new JsonObject
-                        {
-                            ["dialog_title"] = title, ["button"] = button.Current.Name,
-                            ["path"] = Path.GetFullPath(absolutePath), ["submitted"] = true,
-                            ["dialog_closed"] = true, ["fallback"] = "common_file_dialog_win32"
-                        };
-                    }
-                    return new JsonObject
-                    {
-                        ["dialog_title"] = title, ["button"] = button.Current.Name,
-                        ["path"] = Path.GetFullPath(absolutePath), ["submitted"] = true,
-                        ["dialog_closed"] = false, ["fallback"] = "common_file_dialog_win32",
-                        ["unverified_reason"] = MidiImportWorkflowPolicy.SubmissionUnverifiedReason(false)
-                    };
-                }
-
-                var editRectangle = edit.Current.BoundingRectangle;
-                var buttonRectangle = button.Current.BoundingRectangle;
-                if (!editRectangle.IsEmpty && editRectangle.Width > 0 && editRectangle.Height > 0
-                    && !buttonRectangle.IsEmpty && buttonRectangle.Width > 0 && buttonRectangle.Height > 0)
-                {
-                    if (handle != IntPtr.Zero) _ = SetForegroundWindow(handle);
-                    ClickScreenPoint((int)(editRectangle.X + editRectangle.Width / 2),
-                        (int)(editRectangle.Y + editRectangle.Height / 2));
-                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-                    SendKeyChord("CTRL+A");
-                    SendUnicodeText(Path.GetFullPath(absolutePath));
-                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-                    ClickScreenPoint((int)(buttonRectangle.X + buttonRectangle.Width / 2),
-                        (int)(buttonRectangle.Y + buttonRectangle.Height / 2));
-                    var boundedClosed = await WaitForFileDialogToCloseAsync(target, handle,
-                        dialog, title, cancellationToken).ConfigureAwait(false);
-                    return new JsonObject
-                    {
-                        ["dialog_title"] = title, ["button"] = button.Current.Name,
-                        ["path"] = Path.GetFullPath(absolutePath), ["submitted"] = true,
-                        ["dialog_closed"] = boundedClosed, ["fallback"] = "common_file_dialog_bounded_click",
-                        ["unverified_reason"] = MidiImportWorkflowPolicy.SubmissionUnverifiedReason(boundedClosed)
-                    };
-                }
-            }
-            catch (Exception ex) when (IsUnavailableElement(ex)) { }
+                ["dialog_title"] = title, ["button"] = buttonName,
+                ["path"] = full, ["submitted"] = true,
+                ["dialog_closed"] = closed, ["fallback"] = "common_file_dialog_win32",
+                ["unverified_reason"] = MidiImportWorkflowPolicy.SubmissionUnverifiedReason(closed)
+            };
         }
-
-        if (handle == IntPtr.Zero || !IsWindow(handle) || !SetForegroundWindow(handle) || GetForegroundWindow() != handle)
-            return null;
-
-        // Windows' common file dialog exposes Alt+N for the File name field even when
-        // transient UIA descendants become stale while Cubase is creating the dialog.
-        SendKeyChord("ALT+N");
-        await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-        SendKeyChord("CTRL+A");
-        SendUnicodeText(Path.GetFullPath(absolutePath));
-        SendKeyChord("ENTER");
-
-        var closed = await WaitForFileDialogToCloseAsync(target, handle, dialog, title, cancellationToken).ConfigureAwait(false);
-        return new JsonObject
-        {
-            ["dialog_title"] = title, ["button"] = "keyboard:Alt+N/Enter",
-            ["path"] = Path.GetFullPath(absolutePath), ["submitted"] = true,
-            ["dialog_closed"] = closed, ["fallback"] = "common_file_dialog_keyboard",
-            ["unverified_reason"] = MidiImportWorkflowPolicy.SubmissionUnverifiedReason(closed)
-        };
+        catch (Exception ex) when (IsUnavailableElement(ex)) { return null; }
     }
 
     private async Task<bool> WaitForFileDialogToCloseAsync(
@@ -620,9 +581,9 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         FindProcessWindowCandidates(target, CubaseDialogStage.GenericModal, titleFragments,
             window => MatchedTitleFragments(window.Current.Name, titleFragments).Count > 0).FirstOrDefault();
 
-    private AutomationElement? FindMidiImportProjectChoice(CubaseWindowTarget target) =>
+    private AutomationElement? FindMidiImportProjectChoice(CubaseWindowTarget target, UiDialogBaseline? baseline = null) =>
         FindProcessWindowCandidates(target, CubaseDialogStage.MidiImportProjectChoice, [],
-            HasMidiImportProjectChoiceStructure).FirstOrDefault();
+            HasMidiImportProjectChoiceStructure, baseline).FirstOrDefault();
 
     /// <summary>The MIDI import project question exposes Create, Cancel, and No buttons.</summary>
     private static bool HasMidiImportProjectChoiceStructure(AutomationElement window) =>
@@ -630,11 +591,11 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         && FindButton(window, ["cancel", "취소"]) is not null
         && FindButton(window, ["no", "아니요"]) is not null;
 
-    private AutomationElement? FindImportOptionsDialog(CubaseWindowTarget target)
+    private AutomationElement? FindImportOptionsDialog(CubaseWindowTarget target, UiDialogBaseline? baseline = null)
     {
         var declaredTitleFragments = WindowOwnershipPolicy.TitleFragmentsFor(CubaseDialogStage.MidiImportOptions);
         foreach (var window in FindProcessWindowCandidates(target, CubaseDialogStage.MidiImportOptions,
-            declaredTitleFragments, HasImportOptionsStructure))
+            declaredTitleFragments, HasImportOptionsStructure, baseline))
         {
             try
             {
@@ -729,12 +690,6 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             ((ExpandCollapsePattern)expand).Expand();
             return "expand";
         }
-        var rectangle = item.Current.BoundingRectangle;
-        if (!rectangle.IsEmpty && rectangle.Width > 0 && rectangle.Height > 0)
-        {
-            ClickScreenPoint((int)(rectangle.X + rectangle.Width / 2), (int)(rectangle.Y + rectangle.Height / 2));
-            return "bounded_click";
-        }
         throw new InvalidOperationException($"Menu item '{item.Current.Name}' exposes no usable action.");
     }
 
@@ -749,7 +704,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     /// </summary>
     private IReadOnlyList<AutomationElement> FindProcessWindowCandidates(
         CubaseWindowTarget target, CubaseDialogStage stage, IReadOnlyList<string> declaredTitleFragments,
-        Func<AutomationElement, bool> structuralRoleProbe)
+        Func<AutomationElement, bool> structuralRoleProbe, UiDialogBaseline? baseline = null)
     {
         var currentTarget = RefreshTarget(target);
         var cubaseWindows = AutomationElement.RootElement.FindAll(TreeScope.Children,
@@ -774,7 +729,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var candidates = new List<AutomationElement>();
         foreach (var window in cubaseWindows)
             CollectAcceptedWindow(currentTarget, stage, declaredTitleFragments, structuralRoleProbe,
-                cubaseRectangles, window, candidates);
+                cubaseRectangles, window, candidates, baseline);
         foreach (var window in AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition)
                      .Cast<AutomationElement>())
         {
@@ -784,7 +739,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             }
             catch (Exception ex) when (IsUnavailableElement(ex)) { continue; }
             CollectAcceptedWindow(currentTarget, stage, declaredTitleFragments, structuralRoleProbe,
-                cubaseRectangles, window, candidates);
+                cubaseRectangles, window, candidates, baseline);
         }
         return candidates;
     }
@@ -792,10 +747,12 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     /// <summary>Applies the ownership policy to one top-level candidate and keeps it when accepted.</summary>
     private static void CollectAcceptedWindow(CubaseWindowTarget target, CubaseDialogStage stage,
         IReadOnlyList<string> declaredTitleFragments, Func<AutomationElement, bool> structuralRoleProbe,
-        IReadOnlyList<NativeRect> cubaseRectangles, AutomationElement window, List<AutomationElement> candidates)
+        IReadOnlyList<NativeRect> cubaseRectangles, AutomationElement window, List<AutomationElement> candidates,
+        UiDialogBaseline? baseline)
     {
         try
         {
+            if (baseline?.Contains(new IntPtr(window.Current.NativeWindowHandle)) == true) return;
             var facts = ReadUiWindowFacts(window);
             if (!IsOwnershipAccepted(target, stage, declaredTitleFragments, facts,
                 ProbeStructuralRole(structuralRoleProbe, window), cubaseRectangles)) return;
@@ -828,7 +785,8 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     /// visible, carry the title role of the declared stage, expose a usable rectangle, and either run in
     /// the identity-verified Cubase process or be owned by a top-level window of that process.
     /// </summary>
-    private IntPtr FindContainedDialogWindow(CubaseWindowTarget target, CubaseDialogStage stage)
+    private IntPtr FindContainedDialogWindow(CubaseWindowTarget target, CubaseDialogStage stage,
+        UiDialogBaseline? baseline = null)
     {
         var currentTarget = RefreshTarget(target);
         var declaredTitleFragments = WindowOwnershipPolicy.TitleFragmentsFor(stage);
@@ -838,6 +796,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         _ = EnumWindows((handle, enumerateParameter) =>
         {
             if (handle == IntPtr.Zero) return true;
+            if (baseline?.Contains(handle) == true) return true;
             var length = GetWindowTextLength(handle);
             if (length <= 0) return true;
             var title = new StringBuilder(length + 1);
@@ -1037,14 +996,14 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var now = DateTimeOffset.UtcNow;
         if (arguments["element_token"]?.GetValue<string>() is { Length: > 0 } tokenValue)
         {
-            var ok = _tokens.TryGetValue(tokenValue, out var token) && token.ExpiresAt >= now
+            var ok = _tokens.TryGetValue(tokenValue, out var token) && UiInputFreshness.IsLive(token.ExpiresAt, now)
                 && token.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal);
             reason = ok ? string.Empty : "The UI element token is unknown, expired, used, or belongs to another client session.";
             return ok;
         }
         if (arguments["snapshot_id"]?.GetValue<string>() is { Length: > 0 } snapshotValue)
         {
-            var ok = _snapshots.TryGetValue(snapshotValue, out var snapshot) && snapshot.ExpiresAt >= now
+            var ok = _snapshots.TryGetValue(snapshotValue, out var snapshot) && UiInputFreshness.IsLive(snapshot.ExpiresAt, now)
                 && snapshot.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal);
             reason = ok ? string.Empty : "The UI snapshot is unknown, expired, already used, or belongs to another client session.";
             return ok;
@@ -1063,7 +1022,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         string target;
         if (!string.IsNullOrWhiteSpace(tokenValue))
         {
-            if (!_tokens.TryRemove(tokenValue, out var token) || token.ExpiresAt < DateTimeOffset.UtcNow
+            if (!_tokens.TryRemove(tokenValue, out var token) || !UiInputFreshness.IsLive(token.ExpiresAt, DateTimeOffset.UtcNow)
                 || !token.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal))
                 throw new InvalidOperationException("The UI element token is unknown, expired, or belongs to another client session. Inspect the window again.");
             InvokeElement(token, arguments, action);
@@ -1072,7 +1031,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         }
         else if (!string.IsNullOrWhiteSpace(snapshotValue))
         {
-            if (!_snapshots.TryRemove(snapshotValue, out var snapshot) || snapshot.ExpiresAt < DateTimeOffset.UtcNow
+            if (!_snapshots.TryRemove(snapshotValue, out var snapshot) || !UiInputFreshness.IsLive(snapshot.ExpiresAt, DateTimeOffset.UtcNow)
                 || !snapshot.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal))
                 throw new InvalidOperationException("The UI snapshot is unknown, expired, already used, or belongs to another client session. Inspect the window again.");
             InvokeSnapshot(snapshot, arguments, action);
@@ -1104,8 +1063,13 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     private void InvokeElement(UiToken token, JsonObject arguments, string action)
     {
         var process = processInspector.Inspect();
-        if (!process.Running || process.ProcessId != token.ProcessId)
+        if (!process.Running || process.ProcessId != token.ProcessId
+            || token.Window.ProcessStartTime is null || process.StartTime != token.Window.ProcessStartTime)
             throw new InvalidOperationException("Cubase restarted after this UI token was issued.");
+        ValidateWindowBinding(token.Window, process.StartTime);
+        if (string.IsNullOrEmpty(token.ElementRuntimeId)) throw new InvalidOperationException("The UI element has no stable automation identity.");
+        if (!string.Equals(ElementRuntimeId(token.Element), token.ElementRuntimeId, StringComparison.Ordinal))
+            throw new InvalidOperationException("The UI element was replaced after this token was issued.");
         var element = token.Element;
         switch (action)
         {
@@ -1126,6 +1090,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     private void InvokeSnapshot(UiSnapshot snapshot, JsonObject arguments, string action)
     {
         ValidateSnapshotWindow(snapshot);
+        EnsureSnapshotForeground(snapshot);
         var x = arguments["x"]?.GetValue<double>();
         var y = arguments["y"]?.GetValue<double>();
         switch (action)
@@ -1147,11 +1112,12 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     }
 
     private JsonObject BuildElement(AutomationElement element, int processId, string snapshotId, string clientSessionId,
-        int depth, int maxDepth, ref int remaining)
+        int depth, int maxDepth, ref int remaining, UiWindowBinding binding)
     {
         remaining--;
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-        _tokens[token] = new UiToken(element, processId, snapshotId, clientSessionId, DateTimeOffset.UtcNow.AddSeconds(30));
+        _tokens[token] = new UiToken(element, processId, snapshotId, clientSessionId, DateTimeOffset.UtcNow.AddSeconds(30),
+            binding, ElementRuntimeId(element));
         var rectangle = element.Current.BoundingRectangle;
         var patterns = new JsonArray();
         AddPattern(element, patterns, InvokePattern.Pattern, "invoke");
@@ -1166,7 +1132,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             var child = TreeWalker.ControlViewWalker.GetFirstChild(element);
             while (child is not null && remaining > 0)
             {
-                children.Add(BuildElement(child, processId, snapshotId, clientSessionId, depth + 1, maxDepth, ref remaining));
+                children.Add(BuildElement(child, processId, snapshotId, clientSessionId, depth + 1, maxDepth, ref remaining, binding));
                 child = TreeWalker.ControlViewWalker.GetNextSibling(child);
             }
         }
@@ -1285,15 +1251,61 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         }
     }
 
+    private static string ElementRuntimeId(AutomationElement element)
+    {
+        try { return string.Join('.', element.GetRuntimeId()); }
+        catch (Exception ex) when (IsUnavailableElement(ex)) { return string.Empty; }
+    }
+
+    private static UiWindowBinding ReadWindowBinding(AutomationElement window, int processId, DateTimeOffset? processStartTime)
+    {
+        var handle = new IntPtr(window.Current.NativeWindowHandle);
+        NativeRect rectangle = default;
+        if (handle != IntPtr.Zero) _ = GetWindowRect(handle, out rectangle);
+        var title = handle != IntPtr.Zero ? WindowText(handle) : window.Current.Name;
+        var className = handle != IntPtr.Zero ? ClassName(handle) : window.Current.ClassName;
+        return new UiWindowBinding(processId, processStartTime, handle, rectangle, title, className,
+            ElementRuntimeId(window));
+    }
+
+    private static UiWindowFingerprint Fingerprint(UiWindowBinding binding) =>
+        new(binding.ProcessId, binding.ProcessStartTime, binding.Handle, binding.Rectangle.Left, binding.Rectangle.Top,
+            binding.Rectangle.Right, binding.Rectangle.Bottom, binding.Title, binding.ClassName, binding.RuntimeId);
+
+    private void ValidateWindowBinding(UiWindowBinding expected, DateTimeOffset? currentProcessStartTime)
+    {
+        if (expected.Handle == IntPtr.Zero || !IsWindow(expected.Handle) || !IsWindowVisible(expected.Handle))
+            throw new InvalidOperationException("The captured Cubase window no longer exists.");
+        _ = GetWindowThreadProcessId(expected.Handle, out var owner);
+        if (!GetWindowRect(expected.Handle, out var rectangle)) rectangle = default;
+        AutomationElement current;
+        try { current = AutomationElement.FromHandle(expected.Handle); }
+        catch (Exception ex) when (IsUnavailableElement(ex))
+        {
+            throw new InvalidOperationException("The captured Cubase window could not be re-identified.", ex);
+        }
+        var mismatch = UiWindowFingerprintPolicy.Mismatch(Fingerprint(expected),
+            new UiWindowFingerprint(owner, currentProcessStartTime, expected.Handle, rectangle.Left, rectangle.Top,
+                rectangle.Right, rectangle.Bottom, WindowText(expected.Handle), ClassName(expected.Handle), ElementRuntimeId(current)));
+        if (mismatch is not null)
+            throw new InvalidOperationException($"The captured Cubase window is stale ({mismatch}); inspect again before sending input.");
+    }
+
     private void ValidateSnapshotWindow(UiSnapshot snapshot)
     {
         var process = processInspector.Inspect();
-        if (!process.Running || process.ProcessId != snapshot.ProcessId || !IsWindow(snapshot.WindowHandle))
-            throw new InvalidOperationException("Cubase or the captured window changed after this snapshot was issued.");
-        _ = GetWindowThreadProcessId(snapshot.WindowHandle, out var owner);
-        if (owner != snapshot.ProcessId || !SetForegroundWindow(snapshot.WindowHandle)
-            || GetForegroundWindow() != snapshot.WindowHandle)
+        if (!process.Running || process.ProcessId != snapshot.ProcessId || snapshot.ProcessStartTime is null
+            || process.StartTime != snapshot.ProcessStartTime)
+            throw new InvalidOperationException("Cubase restarted after this snapshot was issued.");
+        ValidateWindowBinding(snapshot.Window, process.StartTime);
+        if (!SetForegroundWindow(snapshot.Window.Handle) || GetForegroundWindow() != snapshot.Window.Handle)
             throw new InvalidOperationException("Could not safely activate the captured Cubase window.");
+    }
+
+    private static void EnsureSnapshotForeground(UiSnapshot snapshot)
+    {
+        if (!IsWindow(snapshot.Window.Handle) || GetForegroundWindow() != snapshot.Window.Handle)
+            throw new InvalidOperationException("The captured Cubase window lost foreground before input was sent.");
     }
 
     private static double RequireCoordinate(double? value, string name) =>
@@ -1301,16 +1313,17 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
 
     private static Point SnapshotPoint(UiSnapshot snapshot, double x, double y)
     {
-        var width = snapshot.Rectangle.Right - snapshot.Rectangle.Left;
-        var height = snapshot.Rectangle.Bottom - snapshot.Rectangle.Top;
+        var width = snapshot.Window.Rectangle.Right - snapshot.Window.Rectangle.Left;
+        var height = snapshot.Window.Rectangle.Bottom - snapshot.Window.Rectangle.Top;
         if (x < 0 || y < 0 || x >= width || y >= height)
             throw new ArgumentOutOfRangeException(nameof(x), $"Coordinates must be inside the {width}x{height} snapshot.");
-        return new Point { X = snapshot.Rectangle.Left + (int)Math.Round(x), Y = snapshot.Rectangle.Top + (int)Math.Round(y) };
+        return new Point { X = snapshot.Window.Rectangle.Left + (int)Math.Round(x), Y = snapshot.Window.Rectangle.Top + (int)Math.Round(y) };
     }
 
     private static void MouseClick(UiSnapshot snapshot, double x, double y, bool doubleClick, bool rightClick)
     {
         var point = SnapshotPoint(snapshot, x, y);
+        EnsureSnapshotForeground(snapshot);
         _ = GetCursorPos(out var original);
         try
         {
@@ -1334,6 +1347,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     {
         var start = SnapshotPoint(snapshot, x, y);
         var end = SnapshotPoint(snapshot, x2, y2);
+        EnsureSnapshotForeground(snapshot);
         _ = GetCursorPos(out var original);
         var buttonDown = false;
         try
@@ -1342,6 +1356,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
             SendAll([MouseInputEvent(0x0002)], "mouse down");
             buttonDown = true;
             _ = SetCursorPos(end.X, end.Y);
+            EnsureSnapshotForeground(snapshot);
             SendAll([MouseInputEvent(0x0004)], "mouse up");
             buttonDown = false;
         }
@@ -1359,6 +1374,7 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     private static void MouseScroll(UiSnapshot snapshot, double x, double y, int delta)
     {
         var point = SnapshotPoint(snapshot, x, y);
+        EnsureSnapshotForeground(snapshot);
         _ = GetCursorPos(out var original);
         try
         {
@@ -1431,20 +1447,6 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
     private static Input MouseInputEvent(uint flags) =>
         new() { Type = 0, Union = new InputUnion { Mouse = new MouseInput { Flags = flags } } };
 
-    private static void ClickScreenPoint(int x, int y)
-    {
-        _ = GetCursorPos(out var original);
-        try
-        {
-            if (!SetCursorPos(x, y)) throw new InvalidOperationException("Could not position the pointer on the Cubase dialog.");
-            SendAll([MouseInputEvent(0x0002), MouseInputEvent(0x0004)], "bounded dialog click");
-        }
-        finally
-        {
-            _ = SetCursorPos(original.X, original.Y);
-        }
-    }
-
     private static Input KeyboardInputEvent(ushort virtualKey, bool keyUp) =>
         new() { Type = 1, Union = new InputUnion { Keyboard = new KeyboardInput { VirtualKey = virtualKey, Flags = keyUp ? 0x0002u : 0 } } };
 
@@ -1477,21 +1479,23 @@ public sealed partial class CubaseUiAutomation(CubaseProcessInspector processIns
         var now = DateTimeOffset.UtcNow;
         foreach (var pair in _tokens)
         {
-            if (pair.Value.ExpiresAt < now)
+            if (!UiInputFreshness.IsLive(pair.Value.ExpiresAt, now))
             {
                 _tokens.TryRemove(pair.Key, out _);
             }
         }
         foreach (var pair in _snapshots)
         {
-            if (pair.Value.ExpiresAt < now) _snapshots.TryRemove(pair.Key, out _);
+            if (!UiInputFreshness.IsLive(pair.Value.ExpiresAt, now)) _snapshots.TryRemove(pair.Key, out _);
         }
     }
 
+    private sealed record UiWindowBinding(int ProcessId, DateTimeOffset? ProcessStartTime, IntPtr Handle, NativeRect Rectangle,
+        string Title, string ClassName, string RuntimeId);
     private sealed record UiToken(AutomationElement Element, int ProcessId, string SnapshotId,
-        string ClientSessionId, DateTimeOffset ExpiresAt);
-    private sealed record UiSnapshot(int ProcessId, string SnapshotId, string ClientSessionId,
-        IntPtr WindowHandle, NativeRect Rectangle, string WindowTitle, DateTimeOffset ExpiresAt);
+        string ClientSessionId, DateTimeOffset ExpiresAt, UiWindowBinding Window, string ElementRuntimeId);
+    private sealed record UiSnapshot(int ProcessId, DateTimeOffset? ProcessStartTime, string SnapshotId,
+        string ClientSessionId, UiWindowBinding Window, DateTimeOffset ExpiresAt);
 
     /// <summary>
     /// Cubase process identity one dialog lookup is bound to. <see cref="StartTime"/> is the value the

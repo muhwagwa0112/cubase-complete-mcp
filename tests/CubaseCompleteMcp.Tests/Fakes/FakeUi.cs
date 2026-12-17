@@ -23,6 +23,8 @@ public sealed class FakeUi : IWorkflowUi
     public int MidiSubmissions { get; private set; }
     public int OptionsAccepted { get; private set; }
     private readonly Dictionary<string, UiDialogRef> _open = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> _dialogHandles = new(StringComparer.Ordinal);
+    private long _nextHandle;
 
     public Task<JsonObject> InspectAsync(JsonObject? arguments, string clientSessionId) =>
         Task.FromResult(new JsonObject { ["snapshot_id"] = "snap" });
@@ -43,10 +45,33 @@ public sealed class FakeUi : IWorkflowUi
     }
 
     public Task<JsonObject> ObserveProjectTextAsync(CancellationToken cancellationToken) => Task.FromResult(new JsonObject { ["text"] = "" });
-    public bool HasOpenFileDialog() => false;
-    public bool HasOpenMidiImportFileDialog() => false;
+    public bool HasOpenFileDialog() => _open.Values.Any(dialog =>
+        dialog.Kind is DialogKinds.FileOpen or DialogKinds.FileSave or DialogKinds.ExportAudio or DialogKinds.OverwritePrompt);
+    public bool HasOpenMidiImportFileDialog() => _open.Values.Any(dialog => dialog.Kind == "midi_import");
 
-    public Task<JsonObject> OpenMidiImportDialogViaMenuAsync(CancellationToken cancellationToken)
+    private IntPtr HandleFor(string dialogId)
+    {
+        if (!_dialogHandles.TryGetValue(dialogId, out var handle))
+        {
+            handle = new IntPtr(++_nextHandle);
+            _dialogHandles[dialogId] = handle;
+        }
+        return handle;
+    }
+
+    /// <summary>Simulates a user dialog that is already visible before a workflow captures its baseline.</summary>
+    public UiDialogRef OpenExistingDialog(string kind, string? title = null)
+    {
+        var dialog = new UiDialogRef("dlg-existing-" + (_nextHandle + 1), kind, title ?? kind);
+        HandleFor(dialog.Id);
+        _open[dialog.Id] = dialog;
+        return dialog;
+    }
+
+    public UiDialogBaseline CaptureDialogBaseline() =>
+        new(_open.Keys.Select(HandleFor).ToHashSet());
+
+    public Task<JsonObject> OpenMidiImportDialogViaMenuAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         MenuFallbacks++;
         Actions.Add("menu_fallback");
@@ -56,15 +81,21 @@ public sealed class FakeUi : IWorkflowUi
     private bool _submittedThisImport;
 
     /// <summary>Called at the start of every import workflow; resets the per-import stage script.</summary>
-    public Task<JsonObject?> DismissProjectFolderDialogAsync(CancellationToken cancellationToken)
+    public Task<JsonObject?> DismissProjectFolderDialogAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         _submittedThisImport = false;
-        return Task.FromResult<JsonObject?>(null);
+        // Only a folder dialog that was already present at baseline is stale recovery material.
+        var stale = _open.Values.FirstOrDefault(dialog => dialog.Kind == "project_folder"
+            && baseline.Contains(HandleFor(dialog.Id)));
+        if (stale is null) return Task.FromResult<JsonObject?>(null);
+        _open.Remove(stale.Id);
+        Actions.Add("dismiss:" + stale.Id);
+        return Task.FromResult<JsonObject?>(new JsonObject { ["dialog_title"] = stale.Title, ["dismissed"] = true });
     }
 
     public TimeSpan SubmitDelay { get; set; }
 
-    public async Task<JsonObject> SubmitFileDialogAsync(string absolutePath, CancellationToken cancellationToken)
+    public async Task<JsonObject> SubmitFileDialogAsync(string absolutePath, UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         MidiSubmissions++;
         if (SubmitDelay > TimeSpan.Zero) await Task.Delay(SubmitDelay, cancellationToken);
@@ -74,16 +105,16 @@ public sealed class FakeUi : IWorkflowUi
         return new JsonObject { ["dialog_closed"] = true, ["path"] = absolutePath };
     }
 
-    public Task<JsonObject?> ChooseExistingProjectForMidiImportAsync(CancellationToken cancellationToken) =>
+    public Task<JsonObject?> ChooseExistingProjectForMidiImportAsync(UiDialogBaseline baseline, CancellationToken cancellationToken) =>
         Task.FromResult<JsonObject?>(new JsonObject { ["existing_project_selected"] = true });
 
-    public Task<JsonObject> WaitForMidiImportStageAsync(int timeoutMilliseconds, CancellationToken cancellationToken)
+    public Task<JsonObject> WaitForMidiImportStageAsync(int timeoutMilliseconds, UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         var stage = _submittedThisImport ? MidiStageAfterSubmit : MidiStageAfterCommand;
         return Task.FromResult(new JsonObject { ["stage"] = stage });
     }
 
-    public Task<JsonObject?> AcceptImportOptionsAsync(CancellationToken cancellationToken)
+    public Task<JsonObject?> AcceptImportOptionsAsync(UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         OptionsAccepted++;
         Actions.Add("accept_options");
@@ -91,19 +122,26 @@ public sealed class FakeUi : IWorkflowUi
         return Task.FromResult<JsonObject?>(new JsonObject { ["accepted"] = true });
     }
 
-    public Task<UiDialogRef?> WaitForDialogAsync(string kind, TimeSpan timeout, CancellationToken cancellationToken)
+    public Task<UiDialogRef?> WaitForDialogAsync(string kind, TimeSpan timeout, UiDialogBaseline baseline,
+        CancellationToken cancellationToken)
     {
         if (kind == DialogKinds.OverwritePrompt && OverwritePromptOnSave && Actions.Contains("submit:" + DialogKinds.FileSave))
         {
             OverwritePromptOnSave = false;
             var prompt = new UiDialogRef("dlg-prompt", kind, "Replace?");
+            HandleFor(prompt.Id);
             _open[prompt.Id] = prompt;
             return Task.FromResult<UiDialogRef?>(prompt);
         }
-        if (!AvailableDialogs.Remove(kind)) return Task.FromResult<UiDialogRef?>(null);
-        var dialog = new UiDialogRef("dlg-" + kind, kind, kind);
-        _open[dialog.Id] = dialog;
-        return Task.FromResult<UiDialogRef?>(dialog);
+        if (AvailableDialogs.Remove(kind))
+        {
+            var dialog = new UiDialogRef("dlg-" + kind + "-" + (_nextHandle + 1), kind, kind);
+            HandleFor(dialog.Id);
+            _open[dialog.Id] = dialog;
+            return Task.FromResult<UiDialogRef?>(baseline.Contains(HandleFor(dialog.Id)) ? null : dialog);
+        }
+        var existing = _open.Values.FirstOrDefault(dialog => dialog.Kind == kind && !baseline.Contains(HandleFor(dialog.Id)));
+        return Task.FromResult(existing);
     }
 
     public bool IsDialogOpen(UiDialogRef dialog) => _open.ContainsKey(dialog.Id);

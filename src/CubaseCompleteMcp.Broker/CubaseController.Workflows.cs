@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using CubaseCompleteMcp.Core;
 
@@ -56,11 +57,12 @@ public sealed partial class CubaseController
         var type = context.Plan.Targets["track_type"]!.GetValue<string>();
         var log = new WorkflowLog();
         var beforeIds = context.Plan.BeforeChannelIds.ToHashSet(StringComparer.Ordinal);
+        var dialogBaseline = _ui.CaptureDialogBaseline();
         if (!context.BeforeDispatch()) return ApprovalRace(context);
         var reply = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = context.Plan.Command!.Id }, log, cancellationToken).ConfigureAwait(false);
         if (!reply.Ok) return DriverFailure(context.Request, reply);
 
-        var dialog = await _ui.WaitForDialogAsync(DialogKinds.AddTrack, _timings.DialogStage, cancellationToken).ConfigureAwait(false);
+        var dialog = await _ui.WaitForDialogAsync(DialogKinds.AddTrack, _timings.DialogStage, dialogBaseline, cancellationToken).ConfigureAwait(false);
         if (dialog is not null)
         {
             log.Add("add_track_dialog_found", new JsonObject { ["title"] = dialog.Title });
@@ -207,6 +209,7 @@ public sealed partial class CubaseController
             return NotStarted(context.Request, ErrorCodes.FileChanged, "The project file changed on disk after planning. Nothing was sent.");
         var titleBefore = NormalizeProjectTitle(_processes.Inspect().WindowTitle);
         var started = DateTimeOffset.UtcNow;
+        var dialogBaseline = _ui.CaptureDialogBaseline();
 
         if (!context.BeforeDispatch()) return ApprovalRace(context);
         var dispatched = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = context.Plan.Command!.Id }, log, cancellationToken).ConfigureAwait(false);
@@ -225,7 +228,7 @@ public sealed partial class CubaseController
         }
 
         var dialogKind = action switch { "open" => DialogKinds.FileOpen, "save_as" => DialogKinds.FileSave, _ => DialogKinds.ExportAudio };
-        var dialog = await _ui.WaitForDialogAsync(dialogKind, _timings.DialogStage, cancellationToken).ConfigureAwait(false);
+        var dialog = await _ui.WaitForDialogAsync(dialogKind, _timings.DialogStage, dialogBaseline, cancellationToken).ConfigureAwait(false);
         if (dialog is null)
         {
             log.Add("dialog_not_found", new JsonObject { ["kind"] = dialogKind });
@@ -251,9 +254,10 @@ public sealed partial class CubaseController
                     return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui",
                         named.ErrorCode, named.Message + " No export was started.");
                 }
+                var reopenedBaseline = _ui.CaptureDialogBaseline();
                 var reopened = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = context.Plan.Command!.Id }, log, cancellationToken).ConfigureAwait(false);
                 if (!reopened.Ok) return DriverFailure(context.Request, reopened);
-                dialog = await _ui.WaitForDialogAsync(DialogKinds.ExportAudio, _timings.DialogStage, cancellationToken).ConfigureAwait(false);
+                dialog = await _ui.WaitForDialogAsync(DialogKinds.ExportAudio, _timings.DialogStage, reopenedBaseline, cancellationToken).ConfigureAwait(false);
                 if (dialog is null)
                     return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui", ErrorCodes.StageTimeout,
                         "The export dialog did not reopen after the file name was set. No export was started.");
@@ -296,6 +300,7 @@ public sealed partial class CubaseController
             return await ObserveExportAsync(context, file, started, data, log, cancellationToken).ConfigureAwait(false);
         }
 
+        var promptBaseline = _ui.CaptureDialogBaseline();
         var submit = await _ui.SubmitPathAsync(dialog, file.Path, cancellationToken).ConfigureAwait(false);
         log.Add(submit.Ok ? "path_submitted" : "path_submission_failed", submit.Evidence);
         if (!submit.Ok)
@@ -304,7 +309,7 @@ public sealed partial class CubaseController
 
         if (action == "save_as")
         {
-            var prompt = await _ui.WaitForDialogAsync(DialogKinds.OverwritePrompt, TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+            var prompt = await _ui.WaitForDialogAsync(DialogKinds.OverwritePrompt, TimeSpan.FromMilliseconds(1500), promptBaseline, cancellationToken).ConfigureAwait(false);
             if (prompt is not null)
             {
                 var allowed = context.Operation.Arguments["overwrite"]?.GetValue<bool>() == true && file.Exists
@@ -344,7 +349,7 @@ public sealed partial class CubaseController
         var opened = await PostconditionVerifier.ObserveAsync(async token =>
         {
             if (!activationAnswered && pendingPrompt is null
-                && await _ui.WaitForDialogAsync(DialogKinds.CubasePrompt, TimeSpan.Zero, token).ConfigureAwait(false) is { } prompt)
+                && await _ui.WaitForDialogAsync(DialogKinds.CubasePrompt, TimeSpan.Zero, dialogBaseline, token).ConfigureAwait(false) is { } prompt)
             {
                 var text = await _ui.ReadDialogTextAsync(prompt, token).ConfigureAwait(false) ?? string.Empty;
                 if (IsActivationQuestion(text))
@@ -375,9 +380,24 @@ public sealed partial class CubaseController
                     : "The opened project was not observed in the Cubase window title.");
     }
 
-    internal static bool IsActivationQuestion(string text) =>
-        (text.Contains("activate", StringComparison.OrdinalIgnoreCase) || text.Contains("활성화", StringComparison.Ordinal))
-        && !text.Contains("save", StringComparison.OrdinalIgnoreCase) && !text.Contains("저장", StringComparison.Ordinal);
+    private static readonly Regex ActivationQuestion = new(
+        "^(?:(?:do you want to|would you like to)\\s+activate\\s+(?:(?:the|this|your)\\s+)?(?:current\\s+)?project(?:\\s+now)?\\s*\\?|"
+        + "(?:(?:이|현재)\\s+)?프로젝트를\\s+활성화하시겠습니까\\s*\\?)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex PromptNegation = new(
+        "\\b(?:not|never|no|don't|doesn't|won't|can't|cannot|deactivate|inactive|cancel|abort|discard|stop)\\b"
+        + "|않|말|취소|비활성|하지\\s*마",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    internal static bool IsActivationQuestion(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var normalized = string.Join(" ", text.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        // An affirmative template must match the whole prompt. Negated/unrelated questions (including OCR
+        // that dropped a save warning) stay open for the user instead of turning a substring hit into Enter.
+        return !PromptNegation.IsMatch(normalized) && ActivationQuestion.IsMatch(normalized);
+    }
 
     /// <summary>
     /// The UI adapter supplies the detailed reading code in its evidence; the legacy UiStageResult code remains a
@@ -428,7 +448,8 @@ public sealed partial class CubaseController
                 var bytes = File.ReadAllBytes(file.Path);
                 validation = WavFileValidator.Validate(bytes, expected, latency);
                 // A header can already be complete while data is still streaming; require the size to match the header.
-                return Task.FromResult(new Observation(validation.Valid || validation.Error is not ("data_chunk_truncated" or "data_chunk_missing" or "duration_out_of_tolerance"),
+                return Task.FromResult(new Observation(validation.Valid || validation.Error is not ("data_chunk_truncated" or "data_chunk_missing"
+                    or "duration_out_of_tolerance" or "riff_size_mismatch" or "data_not_frame_aligned"),
                     validation.ToJson(), "wav_header"));
             }
             catch (IOException)
@@ -530,6 +551,7 @@ public sealed partial class CubaseController
         };
         var beforeIds = plan.BeforeChannelIds.ToHashSet(StringComparer.Ordinal);
 
+        var dialogBaseline = _ui.CaptureDialogBaseline();
         if (!context.BeforeDispatch()) return ApprovalRace(context);
         if (plan.Preconditions["transport_playing"]?.GetValue<bool>() == true || plan.Preconditions["transport_recording"]?.GetValue<bool>() == true)
         {
@@ -546,50 +568,48 @@ public sealed partial class CubaseController
                     ErrorCodes.PostconditionTimeout, "Stop was sent but the transport was not observed stopped; the import was not started.");
         }
 
-        var recovered = await _ui.DismissProjectFolderDialogAsync(token).ConfigureAwait(false);
+        var recovered = await _ui.DismissProjectFolderDialogAsync(dialogBaseline, token).ConfigureAwait(false);
         if (recovered is not null) log.Add("stale_project_folder_dialog_closed", recovered);
-        var reusedDialog = _ui.HasOpenMidiImportFileDialog();
-        if (_ui.HasOpenFileDialog() && !reusedDialog)
+        // A dialog that already existed at baseline belongs to the user. Never reuse it: a new import must
+        // be driven only through its own command and a dialog that was not in the baseline.
+        if (_ui.HasOpenFileDialog() || _ui.HasOpenMidiImportFileDialog())
             return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotStarted, data, log, "ui",
-                "FOREIGN_FILE_DIALOG_OPEN", "A non-MIDI Cubase file dialog is already open; the import was not started.");
-        if (!reusedDialog)
-        {
-            var command = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = plan.Command!.Id }, log, token).ConfigureAwait(false);
-            if (!command.Ok) return DriverFailure(context.Request, command);
-        }
-        var stage = reusedDialog ? "midi_file_dialog" : (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+                "FOREIGN_FILE_DIALOG_OPEN", "A Cubase file dialog is already open; the import was not started and the existing dialog was left untouched.");
+        var command = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = plan.Command!.Id }, log, token).ConfigureAwait(false);
+        if (!command.Ok) return DriverFailure(context.Request, command);
+        var stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
         log.Add("stage_" + stage);
         var menuFallbacks = 0;
         if (stage == "project_choice")
         {
-            log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(token).ConfigureAwait(false));
-            stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+            log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(dialogBaseline, token).ConfigureAwait(false));
+            stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
         }
         if (MidiImportWorkflowPolicy.ShouldUseMenuFallback(stage, menuFallbacks))
         {
             menuFallbacks++;
-            log.Add("menu_fallback", await _ui.OpenMidiImportDialogViaMenuAsync(token).ConfigureAwait(false));
-            stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+            log.Add("menu_fallback", await _ui.OpenMidiImportDialogViaMenuAsync(dialogBaseline, token).ConfigureAwait(false));
+            stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
             if (stage == "project_choice")
             {
-                log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(token).ConfigureAwait(false));
-                stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+                log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(dialogBaseline, token).ConfigureAwait(false));
+                stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
             }
         }
         data["menu_fallback_count"] = menuFallbacks;
         if (stage != "midi_file_dialog" && !_ui.HasOpenMidiImportFileDialog())
             return WorkflowResult(context, ResultStatus.Unverified, ExecutionState.Unknown, data, log, "command+ui",
                 ErrorCodes.StageTimeout, "The MIDI file dialog did not appear after the command and one menu fallback. Nothing was submitted.");
-        var submitted = await _ui.SubmitFileDialogAsync(render.Path, token).ConfigureAwait(false);
+        var submitted = await _ui.SubmitFileDialogAsync(render.Path, dialogBaseline, token).ConfigureAwait(false);
         log.Add("file_submitted", submitted);
         if (submitted["dialog_closed"]?.GetValue<bool>() != true)
             return WorkflowResult(context, ResultStatus.Unverified, ExecutionState.Unknown, data, log, "command+ui",
                 "MIDI_FILE_DIALOG_REMAINS", "The MIDI file dialog did not close after one submission; it was not submitted again.");
-        stage = (await _ui.WaitForMidiImportStageAsync(3000, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+        stage = (await _ui.WaitForMidiImportStageAsync(3000, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
         if (stage == "project_choice")
         {
-            log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(token).ConfigureAwait(false));
-            stage = (await _ui.WaitForMidiImportStageAsync(3000, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
+            log.Add("project_choice_existing", await _ui.ChooseExistingProjectForMidiImportAsync(dialogBaseline, token).ConfigureAwait(false));
+            stage = (await _ui.WaitForMidiImportStageAsync(3000, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
         }
         if (stage == "import_options")
         {
@@ -600,7 +620,7 @@ public sealed partial class CubaseController
                 return WorkflowResult(context, ResultStatus.Unverified, ExecutionState.Unknown, data, log, "command+ui",
                     "IMPORT_OPTIONS_PENDING", "Cubase is showing MIDI import options and accept_import_options=false, so they were not accepted.");
             }
-            log.Add("import_options_accepted", await _ui.AcceptImportOptionsAsync(token).ConfigureAwait(false));
+            log.Add("import_options_accepted", await _ui.AcceptImportOptionsAsync(dialogBaseline, token).ConfigureAwait(false));
         }
 
         var expectedNames = expectation.Tracks.Select(track => track.ImportedName).ToArray();

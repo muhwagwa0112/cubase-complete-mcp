@@ -87,8 +87,11 @@ public static class WavFileValidator
         static WavValidation Fail(string error) => new(false, error, 0, 0, 0, 0, 0, "unknown");
         if (bytes.Length < 12 || !bytes[..4].SequenceEqual("RIFF"u8) || !bytes.Slice(8, 4).SequenceEqual("WAVE"u8))
             return Fail("not_riff_wave");
+        var riffSize = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(4, 4));
+        if ((long)riffSize + 8 != bytes.Length) return Fail("riff_size_mismatch");
         var offset = 12;
         int channels = 0, rate = 0, bits = 0, blockAlign = 0;
+        uint byteRate = 0;
         ushort formatTag = 0;
         long dataBytes = -1;
         var format = "unknown";
@@ -102,7 +105,10 @@ public static class WavFileValidator
                 if (size < 16 || body + 16 > bytes.Length) return Fail("fmt_chunk_truncated");
                 formatTag = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body, 2));
                 channels = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body + 2, 2));
-                rate = (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(body + 4, 4));
+                var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(body + 4, 4));
+                if (sampleRate > int.MaxValue) return Fail("invalid_block_align_or_rate");
+                rate = (int)sampleRate;
+                byteRate = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(body + 8, 4));
                 blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body + 12, 2));
                 bits = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body + 14, 2));
                 format = formatTag switch { 1 => "pcm", 3 => "ieee_float", 0xFFFE => "extensible", _ => $"tag_{formatTag}" };
@@ -124,6 +130,10 @@ public static class WavFileValidator
         if (formatTag == 0) return Fail("fmt_chunk_missing");
         if (dataBytes < 0) return Fail("data_chunk_missing");
         if (blockAlign <= 0 || rate <= 0) return Fail("invalid_block_align_or_rate");
+        if (channels <= 0 || bits <= 0 || (long)blockAlign * 8 != (long)channels * bits)
+            return Fail("block_align_mismatch");
+        if ((long)byteRate != (long)rate * blockAlign) return Fail("byte_rate_mismatch");
+        if (dataBytes % blockAlign != 0) return Fail("data_not_frame_aligned");
         var duration = dataBytes / (double)blockAlign / rate;
         return new WavValidation(true, null, channels, rate, bits, dataBytes, duration, format);
     }

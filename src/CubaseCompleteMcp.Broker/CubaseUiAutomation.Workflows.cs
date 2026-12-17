@@ -38,7 +38,8 @@ public sealed partial class CubaseUiAutomation
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown workflow dialog kind.")
     };
 
-    public async Task<UiDialogRef?> WaitForDialogAsync(string kind, TimeSpan timeout, CancellationToken cancellationToken)
+    public async Task<UiDialogRef?> WaitForDialogAsync(string kind, TimeSpan timeout, UiDialogBaseline baseline,
+        CancellationToken cancellationToken)
     {
         var signature = SignatureFor(kind);
         var process = processInspector.Inspect();
@@ -53,6 +54,7 @@ public sealed partial class CubaseUiAutomation
             {
                 foreach (var (handle, title) in ProcessWindows(current.ProcessId))
                 {
+                    if (baseline.Contains(handle)) continue;
                     if (!TitleMatches(kind, title, signature) || !signature.Structure(handle)) continue;
                     if (signature.CommonDialog && ClassName(handle) != "#32770") continue;
                     var id = "dlg_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
@@ -98,11 +100,13 @@ public sealed partial class CubaseUiAutomation
             _ = SetForegroundWindow(owned.Handle);
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
-        if (GetForegroundWindow() != owned.Handle)
+        if (!IsExactForeground(owned.Handle))
             return UiStageResult.Failure("submit_path", "FOREGROUND_NOT_DIALOG", "The file dialog is not the foreground window; nothing was typed or submitted.");
-        if (FocusedWindow(owned.Handle) != edit)
+        if (!UiInputGuard.IsExpectedControl(edit, FocusedWindow(owned.Handle)))
             return UiStageResult.Failure("submit_path", "FILE_NAME_NOT_FOCUSED", "The file-name field does not have keyboard focus; nothing was typed or submitted.");
         SendKeyChord("ctrl+a");
+        if (!IsExactForeground(owned.Handle) || !UiInputGuard.IsExpectedControl(edit, FocusedWindow(owned.Handle)))
+            return UiStageResult.Failure("submit_path", "FOREGROUND_NOT_DIALOG", "The file dialog or file-name focus changed before text was typed; nothing was submitted.");
         SendUnicodeText(full);
         string echoed = string.Empty;
         for (var attempt = 0; attempt < 20; attempt++)
@@ -159,11 +163,9 @@ public sealed partial class CubaseUiAutomation
         var process = processInspector.Inspect();
         if (!process.Running || process.ProcessId is null) return UiStageResult.Failure("rename_text", "CUBASE_NOT_RUNNING", "Cubase is not running.");
         var target = CreateTarget(process);
-        var foreground = GetForegroundWindow();
-        _ = GetWindowThreadProcessId(foreground, out var foregroundProcess);
-        if (!target.IdentityVerified || foregroundProcess != target.ProcessId)
+        if (!target.IdentityVerified || !IsExactForeground(process.WindowHandle))
             return UiStageResult.Failure("rename_text", "FOREGROUND_NOT_CUBASE",
-                "The foreground window does not belong to the verified Cubase process; no keys were sent.");
+                "The verified Cubase main window is not the exact foreground window; no keys were sent.");
         SendKeyChord("ctrl+a");
         SendUnicodeText(name);
         SendKeyChord("enter");
@@ -184,8 +186,8 @@ public sealed partial class CubaseUiAutomation
         for (var attempt = 0; attempt < 10; attempt++)
         {
             var foreground = GetForegroundWindow();
-            var foregroundThread = GetWindowThreadProcessId(foreground, out var foregroundProcess);
-            if (foregroundProcess == process.ProcessId)
+            var foregroundThread = GetWindowThreadProcessId(foreground, out _);
+            if (IsExactForeground(process.WindowHandle) && foreground == process.WindowHandle)
                 return UiStageResult.Success("activate", new JsonObject { ["attempts"] = attempt });
             var current = GetCurrentThreadId();
             var attached = foregroundThread != 0 && foregroundThread != current && AttachThreadInput(current, foregroundThread, true);
@@ -297,8 +299,20 @@ public sealed partial class CubaseUiAutomation
         var path = CaptureWindow(owned.Handle, "prompt-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant());
         if (path is null) return null;
         cancellationToken.ThrowIfCancellationRequested();
-        var lines = await RecognizeTextAsync(path).ConfigureAwait(false);
-        return string.Join(" ", lines.OfType<JsonObject>().Select(line => line["text"]?.GetValue<string>()).Where(text => !string.IsNullOrWhiteSpace(text)));
+        var readings = new List<string>();
+        foreach (var scale in new[] { 1.0, 2.0, 3.0 })
+        {
+            var lines = await RecognizeTextAsync(path, scale).ConfigureAwait(false);
+            var text = string.Join(" ", lines.OfType<JsonObject>().Select(line => line["text"]?.GetValue<string>())
+                .Where(value => !string.IsNullOrWhiteSpace(value)));
+            text = string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (!string.IsNullOrWhiteSpace(text)) readings.Add(text);
+        }
+        if (readings.Count < 2) return null;
+        var first = readings[0];
+        // Prompt text is safety-relevant. An OCR disagreement or a single lucky read is not evidence that
+        // the dialog asks the affirmative activation question, so return null and let the workflow leave it open.
+        return readings.All(text => string.Equals(text, first, StringComparison.OrdinalIgnoreCase)) ? first : null;
     }
 
     public async Task<UiStageResult> PressDefaultButtonAsync(UiDialogRef dialog, CancellationToken cancellationToken)
@@ -310,7 +324,7 @@ public sealed partial class CubaseUiAutomation
             _ = SetForegroundWindow(owned.Handle);
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
-        if (GetForegroundWindow() != owned.Handle)
+        if (!IsExactForeground(owned.Handle))
             return UiStageResult.Failure("default_button", "FOREGROUND_NOT_DIALOG", "The owned dialog is not the foreground window; no key was sent.");
         SendKeyChord("enter");
         return UiStageResult.Success("default_button");
@@ -324,12 +338,19 @@ public sealed partial class CubaseUiAutomation
             _ = SetForegroundWindow(dialog);
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
-        if (GetForegroundWindow() != dialog)
+        if (!IsExactForeground(dialog))
             return UiStageResult.Failure("keyboard", "FOREGROUND_NOT_DIALOG", "The owned dialog is not the foreground window; no keys were sent.");
         if (escape) { SendKeyChord("escape"); return UiStageResult.Success("keyboard"); }
         SendKeyChord("ctrl+a");
+        if (!IsExactForeground(dialog))
+            return UiStageResult.Failure("keyboard", "FOREGROUND_NOT_DIALOG", "The owned dialog lost foreground after Ctrl+A; no text or Enter was sent.");
         if (!string.IsNullOrEmpty(text)) SendUnicodeText(text);
-        if (pressEnter) SendKeyChord("enter");
+        if (pressEnter)
+        {
+            if (!IsExactForeground(dialog))
+                return UiStageResult.Failure("keyboard", "FOREGROUND_NOT_DIALOG", "The owned dialog lost foreground before Enter; Enter was not sent.");
+            SendKeyChord("enter");
+        }
         return UiStageResult.Success("keyboard", new JsonObject { ["characters"] = text?.Length ?? 0 });
     }
 
@@ -337,7 +358,8 @@ public sealed partial class CubaseUiAutomation
     /// Submits the MIDI import file dialog through its Win32 controls. Returns null when no such dialog is found,
     /// so the caller can fall back to UI Automation.
     /// </summary>
-    private async Task<JsonObject?> SubmitMidiFileDialogNativeAsync(CubaseWindowTarget target, string absolutePath, CancellationToken cancellationToken)
+    private async Task<JsonObject?> SubmitMidiFileDialogNativeAsync(CubaseWindowTarget target, string absolutePath,
+        UiDialogBaseline baseline, CancellationToken cancellationToken)
     {
         IntPtr dialog = IntPtr.Zero;
         string title = string.Empty;
@@ -345,7 +367,7 @@ public sealed partial class CubaseUiAutomation
         {
             var current = RefreshTarget(target);
             if (!current.IdentityVerified) return null;
-            (dialog, title) = NativeFileDialog(current.ProcessId, midiImportOnly: true);
+            (dialog, title) = NativeFileDialog(current.ProcessId, midiImportOnly: true, baseline);
             if (dialog == IntPtr.Zero) await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
         if (dialog == IntPtr.Zero) return null;
@@ -374,10 +396,12 @@ public sealed partial class CubaseUiAutomation
     /// A visible common file dialog of the process (class #32770 with a file-name Edit and IDOK), optionally only the
     /// MIDI import one. UI Automation does not list these dialogs on Cubase 15, so stage detection uses this.
     /// </summary>
-    private static (IntPtr Handle, string Title) NativeFileDialog(int processId, bool midiImportOnly)
+    private static (IntPtr Handle, string Title) NativeFileDialog(int processId, bool midiImportOnly,
+        UiDialogBaseline? baseline = null)
     {
         foreach (var (handle, windowTitle) in ProcessWindows(processId))
         {
+            if (baseline?.Contains(handle) == true) continue;
             if (ClassName(handle) != "#32770" || FileNameEdit(handle) == IntPtr.Zero || !HasControl(handle, IdOk)) continue;
             if (midiImportOnly && !IsMidiImportDialogTitle(windowTitle)) continue;
             return (handle, windowTitle);
@@ -450,6 +474,10 @@ public sealed partial class CubaseUiAutomation
         var info = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
         return GetGUIThreadInfo(thread, ref info) ? info.Focus : IntPtr.Zero;
     }
+
+    private static bool IsExactForeground(IntPtr handle) =>
+        handle != IntPtr.Zero && IsWindow(handle) && IsWindowVisible(handle)
+        && UiInputGuard.IsExactForeground(handle, GetForegroundWindow());
 
     [StructLayout(LayoutKind.Sequential)]
     private struct GuiThreadInfo
