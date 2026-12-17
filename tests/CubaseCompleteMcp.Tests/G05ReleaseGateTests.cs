@@ -130,6 +130,18 @@ public sealed class G05ReleaseGateTests : IDisposable
         Assert.False(oldLoaded.Ok); // file installed but Cubase still runs the previous driver
         Assert.False(InstallationCheck.Evaluate(receipt, new string('9', 64), "build-new", 2).Ok); // file replaced
         Assert.False(InstallationCheck.Evaluate(receipt, new string('d', 64), null, null).Ok); // protocol-1 driver without build ID
+
+        var sameRelease = InstallationCheck.Evaluate(receipt, new string('d', 64), "build-new", 2,
+            expectedReleaseManifestSha256: new string('b', 64), expectedCandidateGitSha: new string('a', 40));
+        Assert.True(sameRelease.Ok);
+        Assert.True(sameRelease.ReleaseIdentityMatches);
+        var oldRelease = InstallationCheck.Evaluate(receipt, new string('d', 64), "build-new", 2,
+            expectedReleaseManifestSha256: new string('f', 64), expectedCandidateGitSha: new string('a', 40));
+        Assert.False(oldRelease.Ok);
+        Assert.False(oldRelease.ReleaseIdentityMatches);
+        Assert.True(oldRelease.DriverFileMatches);
+        Assert.True(oldRelease.LoadedBuildMatches);
+        Assert.Contains(oldRelease.Problems, problem => problem.Contains("REINSTALL_REQUIRED", StringComparison.Ordinal));
     }
 
     public void Dispose()

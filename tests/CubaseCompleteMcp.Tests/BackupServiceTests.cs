@@ -51,6 +51,37 @@ public sealed class BackupServiceTests : IDisposable
         Assert.False(File.Exists(Path.Combine(paths.ActiveDriverDirectory, "stale.js")));
     }
 
+    [Fact]
+    public void BackupManifest_IncludesNestedManifestAndRestoreRejectsUnlistedFiles()
+    {
+        var paths = CreatePaths();
+        Write(Path.Combine(paths.CubasePreferences, "Defaults.xml"), "original-preferences");
+        Write(Path.Combine(paths.CubasePreferences, "manifest.json"), "a preference file named manifest.json");
+        var service = new BackupService(paths, () => false);
+        var backup = service.Create("integrity");
+
+        using (var manifest = JsonDocument.Parse(File.ReadAllText(backup.ManifestPath)))
+        {
+            var listed = manifest.RootElement.GetProperty("files").EnumerateArray()
+                .Select(item => item.GetProperty("path").GetString()).ToArray();
+            Assert.Contains("Cubase 15_64/manifest.json", listed);
+            Assert.DoesNotContain("manifest.json", listed);
+        }
+
+        var extra = Path.Combine(backup.Root, "Cubase 15_64", "injected.txt");
+        Write(extra, "not listed in the backup manifest");
+        Write(Path.Combine(paths.CubasePreferences, "Defaults.xml"), "current-preferences");
+        var rejected = Assert.Throws<InvalidDataException>(() => service.Restore(backup.Root, true));
+        Assert.Contains("does not list", rejected.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("current-preferences", File.ReadAllText(Path.Combine(paths.CubasePreferences, "Defaults.xml")));
+
+        File.Delete(extra);
+        service.Restore(backup.Root, true);
+        Assert.Equal("a preference file named manifest.json",
+            File.ReadAllText(Path.Combine(paths.CubasePreferences, "manifest.json")));
+        Assert.Equal("original-preferences", File.ReadAllText(Path.Combine(paths.CubasePreferences, "Defaults.xml")));
+    }
+
     private CubasePaths CreatePaths()
     {
         var state = Path.Combine(_root, "state");

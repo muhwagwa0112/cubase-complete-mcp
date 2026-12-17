@@ -1,10 +1,15 @@
-﻿// See https://aka.ms/new-console-template for more information
+// See https://aka.ms/new-console-template for more information
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CubaseCompleteMcp.Core;
 
 var paths = CubasePaths.Discover(FindRepositoryRoot());
+if (Environment.GetEnvironmentVariable("CUBASE_COMPLETE_MCP_LOCAL_STATE") is { Length: > 0 } stateOverride)
+{
+    var state = Path.GetFullPath(stateOverride);
+    paths = paths with { LocalStateRoot = state, BackupsRoot = Path.Combine(state, "backups") };
+}
 var command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help";
 try
 {
@@ -175,9 +180,10 @@ async Task<object> DoctorAsync()
         }
         var registeredCommand = GetRegisteredCodexCommand();
         var activeDriverScript = Path.Combine(paths.ActiveDriverDirectory, "CBMCP_CompleteBridge.js");
-        var generatedDriverScript = Path.Combine(paths.RepositoryRoot, "artifacts", "driver", "CBMCP_CompleteBridge.js");
         var activeDriverHash = HashFile(activeDriverScript);
-        var generatedDriverHash = HashFile(generatedDriverScript);
+        var releaseReferenceDriver = release?.Manifest.Files.FirstOrDefault(file => file.Role == ReleaseRoles.DriverScript);
+        var latestReceipt = LatestInstallationReceipt();
+        var installationCheck = InstallationCheckFor(latestReceipt, activeDriverHash, brokerStatus, release);
         var serverProcesses = RuntimeProcesses("CubaseCompleteMcp.Server", release?.Manifest.ReleaseId);
         var brokerProcesses = RuntimeProcesses("CubaseCompleteMcp.Broker", release?.Manifest.ReleaseId);
         var clientIdentity = BuildIdentityService.Current();
@@ -190,8 +196,10 @@ async Task<object> DoctorAsync()
             key_command_categories = catalog?.CategoryCount ?? 0,
             active_driver = Directory.Exists(paths.ActiveDriverDirectory),
             active_driver_sha256 = activeDriverHash,
-            generated_driver_sha256 = generatedDriverHash,
-            active_driver_matches_generated = activeDriverHash is not null && activeDriverHash == generatedDriverHash,
+            driver_comparison_basis = "installation_receipt",
+            expected_installed_driver_sha256 = latestReceipt?.InstalledDriverSha256,
+            active_driver_matches_receipt = installationCheck.DriverFileMatches,
+            selected_release_reference_driver_sha256 = releaseReferenceDriver?.Sha256,
             legacy_driver = Directory.Exists(Path.Combine(paths.LocalDriverRoot, "FIGStudio")),
             selected_release_id = release?.Manifest.ReleaseId,
             selected_release_git_sha = release?.Manifest.GitSha,
@@ -208,8 +216,8 @@ async Task<object> DoctorAsync()
             running_server_processes = serverProcesses,
             running_broker_processes = brokerProcesses,
             stale_server_processes = serverProcesses.Where(item => item.IsStale).ToArray(),
-            latest_installation_receipt = LatestInstallationReceipt(),
-            installation_check = InstallationCheckFor(activeDriverHash, brokerStatus),
+            latest_installation_receipt = latestReceipt,
+            installation_check = installationCheck,
             loaded_driver_build_id = brokerStatus?.Data?["status"]?["data"]?["driver_build_id"]?.GetValue<string>(),
             loaded_driver_contract_version = brokerStatus?.Data?["status"]?["data"]?["driver_contract_version"]?.ToJsonString(),
             paths,
@@ -219,24 +227,23 @@ async Task<object> DoctorAsync()
     }
 }
 
-object? InstallationCheckFor(string? activeDriverHash, BrokerResponse? brokerStatus)
+InstallationCheckResult InstallationCheckFor(InstallationReceipt? receipt, string? activeDriverHash,
+    BrokerResponse? brokerStatus, ValidatedRelease? release)
 {
-    var directory = Path.Combine(paths.LocalStateRoot, "installation-receipts");
-    var latest = Directory.Exists(directory)
-        ? Directory.EnumerateFiles(directory, "*.json").OrderByDescending(path => path, StringComparer.Ordinal).FirstOrDefault() : null;
-    if (latest is null) return new { ok = false, problems = new[] { "No installation receipt exists; run setup." } };
-    var receipt = JsonSerializer.Deserialize<InstallationReceipt>(File.ReadAllText(latest), JsonOptions())!;
+    if (receipt is null)
+        return new InstallationCheckResult(false, false, false, false, ["No installation receipt exists; run setup."]);
     var status = brokerStatus?.Data?["status"]?["data"];
-    var contract = status?["driver_contract_version"] is { } node && int.TryParse(node.ToJsonString(), out var parsed) ? parsed : (int?)null;
-    return InstallationCheck.Evaluate(receipt, activeDriverHash, status?["driver_build_id"]?.GetValue<string>(), contract);
+    var contract = status?["driver_contract_version"] is { } node && int.TryParse(node.ToJsonString(), out var parsed) ? (int?)parsed : null;
+    return InstallationCheck.Evaluate(receipt, activeDriverHash, status?["driver_build_id"]?.GetValue<string>(), contract,
+        release?.ManifestSha256, release?.Manifest.CandidateGitSha);
 }
 
-object? LatestInstallationReceipt()
+InstallationReceipt? LatestInstallationReceipt()
 {
     var directory = Path.Combine(paths.LocalStateRoot, "installation-receipts");
     if (!Directory.Exists(directory)) return null;
     var latest = Directory.EnumerateFiles(directory, "*.json").OrderByDescending(path => path, StringComparer.Ordinal).FirstOrDefault();
-    return latest is null ? null : JsonDocument.Parse(File.ReadAllText(latest)).RootElement.Clone();
+    return latest is null ? null : JsonSerializer.Deserialize<InstallationReceipt>(File.ReadAllText(latest), JsonOptions());
 }
 
 object CleanupSessions(string[] input)
@@ -284,7 +291,13 @@ object RegisterCodex(bool remove, string[] input)
     File.WriteAllText(backupPath, previous.ExitCode == 0 ? previous.Output : "(no previous registration)");
     if (remove)
     {
+        var snapshot = CaptureCodexConfig();
         var removed = RunCodex(codex, ["mcp", "remove", CubaseConstants.ServerName], allowFailure: true);
+        if (CodexReportedFailure(removed))
+        {
+            var failure = new InvalidOperationException($"Codex did not unregister '{CubaseConstants.ServerName}': {DescribeCodexResult(removed)}");
+            throw RestoreCodexAfterFailure(snapshot, failure);
+        }
         return new { action = "unregistered", name = CubaseConstants.ServerName, previous_registration_backup = backupPath, output = removed.Output.Trim() };
     }
 
@@ -304,20 +317,96 @@ object RegisterCodex(bool remove, string[] input)
         server = release.ServerPath;
     }
 
-    _ = RunCodex(codex, ["mcp", "remove", CubaseConstants.ServerName], allowFailure: true);
+    var previousConfig = CaptureCodexConfig();
+    var removedExisting = RunCodex(codex, ["mcp", "remove", CubaseConstants.ServerName], allowFailure: true);
+    if (previous.ExitCode == 0 && CodexReportedFailure(removedExisting))
+    {
+        var failure = new InvalidOperationException(
+            $"Codex could not remove the previous '{CubaseConstants.ServerName}' registration: {DescribeCodexResult(removedExisting)}");
+        throw RestoreCodexAfterFailure(previousConfig, failure);
+    }
     var arguments = server.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
         ? new[] { "mcp", "add", CubaseConstants.ServerName, "--", "dotnet", server }
         : new[] { "mcp", "add", CubaseConstants.ServerName, "--", server };
-    var added = RunCodex(codex, arguments);
-    return new
+    try
     {
-        action = release is null ? "registered_debug_build" : "registered", name = CubaseConstants.ServerName, server,
-        release_id = release?.Manifest.ReleaseId, git_sha = release?.Manifest.CandidateGitSha, manifest_sha256 = release?.ManifestSha256,
-        previous_registration_backup = backupPath, activation_pending_new_task = true,
-        stale_server_processes = RuntimeProcesses("CubaseCompleteMcp.Server", release?.Manifest.ReleaseId)
-            .Where(item => item.IsStale).ToArray(),
-        output = added.Output.Trim()
-    };
+        var added = RunCodex(codex, arguments);
+        if (CodexReportedFailure(added))
+            throw new InvalidOperationException($"Codex did not register '{CubaseConstants.ServerName}': {DescribeCodexResult(added)}");
+        return new
+        {
+            action = release is null ? "registered_debug_build" : "registered", name = CubaseConstants.ServerName, server,
+            release_id = release?.Manifest.ReleaseId, git_sha = release?.Manifest.CandidateGitSha, manifest_sha256 = release?.ManifestSha256,
+            previous_registration_backup = backupPath, activation_pending_new_task = true,
+            stale_server_processes = RuntimeProcesses("CubaseCompleteMcp.Server", release?.Manifest.ReleaseId)
+                .Where(item => item.IsStale).ToArray(),
+            output = added.Output.Trim()
+        };
+    }
+    catch (Exception error)
+    {
+        throw RestoreCodexAfterFailure(previousConfig, error);
+    }
+}
+
+(string Path, byte[]? Bytes) CaptureCodexConfig()
+{
+    var codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+    if (string.IsNullOrWhiteSpace(codexHome))
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(profile))
+            throw new InvalidOperationException("Cannot locate the Codex configuration directory. Set CODEX_HOME and retry.");
+        codexHome = Path.Combine(profile, ".codex");
+    }
+    var path = Path.Combine(Path.GetFullPath(codexHome), "config.toml");
+    return (path, File.Exists(path) ? File.ReadAllBytes(path) : null);
+}
+
+void RestoreCodexConfig((string Path, byte[]? Bytes) snapshot)
+{
+    if (snapshot.Bytes is null)
+    {
+        if (File.Exists(snapshot.Path)) File.Delete(snapshot.Path);
+        return;
+    }
+    Directory.CreateDirectory(Path.GetDirectoryName(snapshot.Path)!);
+    var temporary = snapshot.Path + ".cbmcp-restore-" + Guid.NewGuid().ToString("N");
+    try
+    {
+        File.WriteAllBytes(temporary, snapshot.Bytes);
+        File.Move(temporary, snapshot.Path, overwrite: true);
+    }
+    finally
+    {
+        if (File.Exists(temporary)) File.Delete(temporary);
+    }
+}
+
+Exception RestoreCodexAfterFailure((string Path, byte[]? Bytes) snapshot, Exception failure)
+{
+    try
+    {
+        RestoreCodexConfig(snapshot);
+        return new InvalidOperationException($"{failure.Message} The previous Codex configuration was restored.", failure);
+    }
+    catch (Exception restoreError)
+    {
+        return new InvalidOperationException(
+            $"{failure.Message} The previous Codex configuration could not be restored: {restoreError.Message}",
+            new AggregateException(failure, restoreError));
+    }
+}
+
+static bool CodexReportedFailure((int ExitCode, string Output, string Error) result) =>
+    result.ExitCode != 0 || !string.IsNullOrWhiteSpace(result.Error);
+
+static string DescribeCodexResult((int ExitCode, string Output, string Error) result)
+{
+    var detail = !string.IsNullOrWhiteSpace(result.Error) ? result.Error.Trim()
+        : !string.IsNullOrWhiteSpace(result.Output) ? result.Output.Trim()
+        : "no diagnostic output";
+    return $"exit {result.ExitCode}: {detail}";
 }
 
 (int ExitCode, string Output, string Error) RunCodex(string executable, string[] arguments, bool allowFailure = false)

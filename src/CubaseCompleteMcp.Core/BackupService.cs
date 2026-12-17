@@ -39,8 +39,9 @@ public sealed class BackupService
         CopyDirectory(legacyRoot, Path.Combine(root, "MIDI Remote", "Local", "FIGStudio"));
         CopyDirectory(paths.UserSettingsRoot, Path.Combine(root, "MIDI Remote", "User Settings"));
 
+        var manifestPath = Path.Combine(root, "manifest.json");
         var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Where(path => !path.EndsWith("manifest.json", StringComparison.OrdinalIgnoreCase))
+            .Where(path => !Path.GetFullPath(path).Equals(manifestPath, StringComparison.OrdinalIgnoreCase))
             .Select(path => new
             {
                 path = Path.GetRelativePath(root, path).Replace('\\', '/'),
@@ -49,7 +50,6 @@ public sealed class BackupService
             })
             .OrderBy(item => item.path, StringComparer.Ordinal)
             .ToArray();
-        var manifestPath = Path.Combine(root, "manifest.json");
         File.WriteAllText(manifestPath, JsonSerializer.Serialize(new
         {
             schema_version = 2,
@@ -59,6 +59,10 @@ public sealed class BackupService
             components,
             files
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
+        using (ValidateManifest(root, manifestPath))
+        {
+            // Creation is not complete unless the written manifest covers exactly the files in this backup.
+        }
 
         return new BackupResult(root, files.Length, files.Sum(static file => file.bytes), manifestPath);
     }
@@ -112,22 +116,47 @@ public sealed class BackupService
 
     private static JsonDocument ValidateManifest(string root, string manifestPath)
     {
+        root = Path.GetFullPath(root);
+        manifestPath = Path.GetFullPath(manifestPath);
         var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
-        if (!document.RootElement.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("Backup manifest does not contain a files array.");
-        foreach (var item in files.EnumerateArray())
+        try
         {
-            var relative = item.GetProperty("path").GetString() ?? throw new InvalidDataException("Manifest file path is null.");
-            var expected = item.GetProperty("sha256").GetString() ?? throw new InvalidDataException("Manifest hash is null.");
-            var candidate = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
-            if (!candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(candidate))
-                throw new InvalidDataException($"Backup file is missing or escapes the backup root: {relative}");
-            var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate))).ToLowerInvariant();
-            if (!CryptographicOperations.FixedTimeEquals(System.Text.Encoding.ASCII.GetBytes(actual),
-                    System.Text.Encoding.ASCII.GetBytes(expected.ToLowerInvariant())))
-                throw new InvalidDataException($"Backup hash mismatch: {relative}");
+            if (!document.RootElement.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("Backup manifest does not contain a files array.");
+            var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var item in files.EnumerateArray())
+            {
+                var relative = item.GetProperty("path").GetString() ?? throw new InvalidDataException("Manifest file path is null.");
+                var normalized = relative.Replace('\\', '/');
+                if (string.IsNullOrWhiteSpace(normalized) || !listed.Add(normalized))
+                    throw new InvalidDataException($"Backup manifest has an empty or duplicate file path: {relative}");
+                var candidate = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)));
+                if (candidate.Equals(manifestPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Backup manifest must not list itself.");
+                if (!candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) || !File.Exists(candidate))
+                    throw new InvalidDataException($"Backup file is missing or escapes the backup root: {relative}");
+                var expected = item.GetProperty("sha256").GetString() ?? throw new InvalidDataException("Manifest hash is null.");
+                var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate))).ToLowerInvariant();
+                if (!CryptographicOperations.FixedTimeEquals(System.Text.Encoding.ASCII.GetBytes(actual),
+                        System.Text.Encoding.ASCII.GetBytes(expected.ToLowerInvariant())))
+                    throw new InvalidDataException($"Backup hash mismatch: {relative}");
+            }
+
+            var actualFiles = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+                .Where(path => !Path.GetFullPath(path).Equals(manifestPath, StringComparison.OrdinalIgnoreCase))
+                .Select(path => Path.GetRelativePath(root, path).Replace('\\', '/'))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var unlisted = actualFiles.Except(listed, StringComparer.OrdinalIgnoreCase).OrderBy(path => path, StringComparer.Ordinal).ToArray();
+            if (unlisted.Length > 0)
+                throw new InvalidDataException($"Backup contains files the manifest does not list: {string.Join(", ", unlisted.Take(5))}");
+            return document;
         }
-        return document;
+        catch
+        {
+            document.Dispose();
+            throw;
+        }
     }
 
     private void RestoreComponent(string source, string destination, bool existed)

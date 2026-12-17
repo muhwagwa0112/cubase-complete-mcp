@@ -211,21 +211,36 @@ public sealed record InstallationReceipt(
     string InstallPathRedacted,
     string? BackupId);
 
-public sealed record InstallationCheckResult(bool DriverFileMatches, bool LoadedBuildMatches, bool ContractMatches, string[] Problems)
+public sealed record InstallationCheckResult(bool DriverFileMatches, bool LoadedBuildMatches, bool ContractMatches,
+    bool ReleaseIdentityMatches, string[] Problems)
 {
-    public bool Ok => DriverFileMatches && LoadedBuildMatches && ContractMatches;
+    public bool Ok => DriverFileMatches && LoadedBuildMatches && ContractMatches && ReleaseIdentityMatches;
 }
 
 /// <summary>
 /// Compares the installed driver file and the driver actually loaded by Cubase with the installation receipt. Both the
 /// file hash and the runtime build ID must match; a matching file with an old loaded driver (Cubase not restarted) fails.
+/// When a selected release is supplied, the receipt must also belong to that exact release manifest and source candidate.
 /// </summary>
 public static class InstallationCheck
 {
     public static InstallationCheckResult Evaluate(InstallationReceipt receipt, string? activeDriverSha256, string? loadedBuildId,
-        int? loadedContractVersion)
+        int? loadedContractVersion, string? expectedReleaseManifestSha256 = null, string? expectedCandidateGitSha = null)
     {
         var problems = new List<string>();
+        var releaseIdentityMatches = true;
+        if (expectedReleaseManifestSha256 is not null && !expectedReleaseManifestSha256.Equals(receipt.ReleaseManifestSha256,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            releaseIdentityMatches = false;
+            problems.Add("REINSTALL_REQUIRED: The installation receipt belongs to a different release manifest. Run setup from the selected release.");
+        }
+        if (expectedCandidateGitSha is not null && !expectedCandidateGitSha.Equals(receipt.CandidateGitSha,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            releaseIdentityMatches = false;
+            problems.Add("REINSTALL_REQUIRED: The installation receipt belongs to a different source candidate. Run setup from the selected release.");
+        }
         var fileMatches = activeDriverSha256 is not null && activeDriverSha256.Equals(receipt.InstalledDriverSha256, StringComparison.OrdinalIgnoreCase);
         if (!fileMatches) problems.Add("The installed driver file differs from the installation receipt.");
         var buildMatches = loadedBuildId is not null && loadedBuildId.Equals(receipt.ExpectedDriverBuildId, StringComparison.Ordinal);
@@ -234,6 +249,6 @@ public static class InstallationCheck
             : "Cubase has loaded a different driver build than the one installed; restart Cubase or reinstall.");
         var contractMatches = loadedContractVersion == CubaseConstants.DriverContractVersion;
         if (!contractMatches) problems.Add($"The loaded driver contract is {loadedContractVersion?.ToString() ?? "unknown"}, not {CubaseConstants.DriverContractVersion}.");
-        return new InstallationCheckResult(fileMatches, buildMatches, contractMatches, problems.ToArray());
+        return new InstallationCheckResult(fileMatches, buildMatches, contractMatches, releaseIdentityMatches, problems.ToArray());
     }
 }
