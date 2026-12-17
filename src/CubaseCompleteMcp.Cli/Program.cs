@@ -165,7 +165,7 @@ async Task<object> DoctorAsync()
     {
         brokerError = error.Message;
     }
-    var process = Process.GetProcessesByName("Cubase15").FirstOrDefault();
+    var process = CubaseInstallationResolver.FindLatestRunningProcess();
     using (process)
     {
         var catalog = File.Exists(paths.KeyCommandsFile) ? KeyCommandCatalog.Load(paths.KeyCommandsFile) : null;
@@ -468,7 +468,7 @@ static string? OptionValue(string[] values, string name)
 
 void EnsureCubaseClosed(string operation)
 {
-    if (Process.GetProcessesByName("Cubase15").Length > 0)
+    if (CubaseInstallationResolver.IsAnyProcessRunning())
         throw new InvalidOperationException($"Close Cubase before {operation}; its preferences and MIDI Remote scripts are preserved until then.");
 }
 

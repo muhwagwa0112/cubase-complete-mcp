@@ -13,7 +13,7 @@ public sealed class BackupService
     public BackupService(CubasePaths paths, Func<bool>? isCubaseRunning = null)
     {
         this.paths = paths;
-        _isCubaseRunning = isCubaseRunning ?? (() => System.Diagnostics.Process.GetProcessesByName("Cubase15").Length > 0);
+        _isCubaseRunning = isCubaseRunning ?? CubaseInstallationResolver.IsAnyProcessRunning;
     }
 
     public BackupResult Create(string label = "manual")
@@ -26,6 +26,7 @@ public sealed class BackupService
 
         var root = Path.Combine(paths.BackupsRoot, $"{DateTimeOffset.Now:yyyyMMdd-HHmmss}-{safeLabel}");
         Directory.CreateDirectory(root);
+        var preferencesFolder = PreferencesFolderName(paths.CubasePreferences);
         var legacyRoot = Path.GetFullPath(Path.Combine(paths.LocalDriverRoot, "FIGStudio"));
         var components = new
         {
@@ -34,7 +35,7 @@ public sealed class BackupService
             legacy_driver = Directory.Exists(legacyRoot),
             user_settings = Directory.Exists(paths.UserSettingsRoot)
         };
-        CopyDirectory(paths.CubasePreferences, Path.Combine(root, "Cubase 15_64"));
+        CopyDirectory(paths.CubasePreferences, Path.Combine(root, preferencesFolder));
         CopyDirectory(paths.ActiveDriverDirectory, Path.Combine(root, "MIDI Remote", "Local", CubaseConstants.DeviceVendor, CubaseConstants.DeviceName));
         CopyDirectory(legacyRoot, Path.Combine(root, "MIDI Remote", "Local", "FIGStudio"));
         CopyDirectory(paths.UserSettingsRoot, Path.Combine(root, "MIDI Remote", "User Settings"));
@@ -57,6 +58,7 @@ public sealed class BackupService
             machine = Environment.MachineName,
             user = Environment.UserName,
             components,
+            cubase_preferences_folder = preferencesFolder,
             files
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
         using (ValidateManifest(root, manifestPath))
@@ -89,12 +91,13 @@ public sealed class BackupService
             throw new InvalidDataException("Backup schema v2 with component presence metadata is required for an exact restore.");
         }
 
+        var preferencesFolder = ResolvePreferencesBackupFolder(backupRoot, manifestDocument.RootElement, paths.CubasePreferences);
         if (_isCubaseRunning())
         {
             throw new InvalidOperationException("Close Cubase before restoring its preferences or MIDI Remote scripts.");
         }
 
-        RestoreComponent(Path.Combine(backupRoot, "Cubase 15_64"), paths.CubasePreferences,
+        RestoreComponent(Path.Combine(backupRoot, preferencesFolder), paths.CubasePreferences,
             components.GetProperty("cubase_preferences").GetBoolean());
         RestoreComponent(Path.Combine(backupRoot, "MIDI Remote", "Local", "FIGStudio"),
             Path.Combine(paths.LocalDriverRoot, "FIGStudio"), components.GetProperty("legacy_driver").GetBoolean());
@@ -112,6 +115,43 @@ public sealed class BackupService
         if (!Directory.Exists(sourceDirectory))
             throw new DirectoryNotFoundException($"Generated driver directory is missing: {sourceDirectory}");
         RestoreComponent(sourceDirectory, paths.ActiveDriverDirectory, true);
+    }
+
+    private static string PreferencesFolderName(string preferencesPath)
+    {
+        var folder = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(preferencesPath)));
+        if (string.IsNullOrWhiteSpace(folder))
+            throw new InvalidOperationException("The selected Cubase preferences path has no folder name to record in the backup.");
+        return folder;
+    }
+
+    private static string ResolvePreferencesBackupFolder(string backupRoot, JsonElement manifest, string destinationPreferences)
+    {
+        if (manifest.TryGetProperty("cubase_preferences_folder", out var stored))
+        {
+            if (stored.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("Backup manifest has a non-string cubase_preferences_folder.");
+            var name = stored.GetString();
+            if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || Path.IsPathRooted(name)
+                || Path.GetFileName(name) != name)
+                throw new InvalidDataException("Backup manifest has an invalid cubase_preferences_folder.");
+            return name;
+        }
+
+        // Backups made before version-neutral paths stored the selected preferences under a version-named directory
+        // without a manifest field. Prefer that exact name, then the numerically newest such directory.
+        var preferred = PreferencesFolderName(destinationPreferences);
+        var candidates = new List<CubaseVersionInfo>();
+        foreach (var directory in Directory.EnumerateDirectories(backupRoot, "*", SearchOption.TopDirectoryOnly))
+        {
+            var name = Path.GetFileName(directory);
+            if (!string.IsNullOrWhiteSpace(name)
+                && CubaseInstallationResolver.TryParsePreferencesFolderName(name, out var version))
+                candidates.Add(version);
+        }
+        var exact = candidates.FirstOrDefault(version => version.PreferencesFolderName.Equals(preferred, StringComparison.OrdinalIgnoreCase));
+        return (exact ?? candidates.OrderByDescending(version => version).FirstOrDefault())?.PreferencesFolderName
+            ?? preferred;
     }
 
     private static JsonDocument ValidateManifest(string root, string manifestPath)

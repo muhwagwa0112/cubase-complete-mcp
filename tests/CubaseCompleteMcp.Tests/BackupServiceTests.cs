@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CubaseCompleteMcp.Core;
 
 namespace CubaseCompleteMcp.Tests;
@@ -82,14 +83,54 @@ public sealed class BackupServiceTests : IDisposable
         Assert.Equal("original-preferences", File.ReadAllText(Path.Combine(paths.CubasePreferences, "Defaults.xml")));
     }
 
-    private CubasePaths CreatePaths()
+    [Fact]
+    public void BackupRoundTrip_UsesTheSelectedCubase16PreferencesFolderName()
+    {
+        var paths = CreatePaths("Cubase 16_64");
+        Write(Path.Combine(paths.CubasePreferences, "Defaults.xml"), "cubase16-preferences");
+        var service = new BackupService(paths, () => false);
+
+        var backup = service.Create("v16");
+        using (var manifest = JsonDocument.Parse(File.ReadAllText(backup.ManifestPath)))
+        {
+            Assert.Equal("Cubase 16_64",
+                manifest.RootElement.GetProperty("cubase_preferences_folder").GetString());
+        }
+        Assert.True(File.Exists(Path.Combine(backup.Root, "Cubase 16_64", "Defaults.xml")));
+        Assert.False(Directory.Exists(Path.Combine(backup.Root, "Cubase 15_64")));
+
+        Write(Path.Combine(paths.CubasePreferences, "Defaults.xml"), "mutated");
+        service.Restore(backup.Root, true);
+        Assert.Equal("cubase16-preferences", File.ReadAllText(Path.Combine(paths.CubasePreferences, "Defaults.xml")));
+    }
+
+    [Fact]
+    public void Restore_AcceptsALegacyCubase15BackupWithoutTheNewManifestField()
+    {
+        var paths15 = CreatePaths("Cubase 15_64");
+        Write(Path.Combine(paths15.CubasePreferences, "Defaults.xml"), "legacy-cubase15-preferences");
+        var legacy = new BackupService(paths15, () => false).Create("legacy");
+        var manifest = JsonNode.Parse(File.ReadAllText(legacy.ManifestPath))!.AsObject();
+        Assert.True(manifest.Remove("cubase_preferences_folder"));
+        File.WriteAllText(legacy.ManifestPath, manifest.ToJsonString());
+
+        var paths16 = CreatePaths("Cubase 16_64");
+        Write(Path.Combine(paths16.CubasePreferences, "Defaults.xml"), "current-cubase16-preferences");
+        new BackupService(paths16, () => false).Restore(legacy.Root, true);
+
+        Assert.Equal("legacy-cubase15-preferences",
+            File.ReadAllText(Path.Combine(paths16.CubasePreferences, "Defaults.xml")));
+    }
+
+    private CubasePaths CreatePaths(string preferencesFolder = "Cubase 15_64")
     {
         var state = Path.Combine(_root, "state");
         var midi = Path.Combine(_root, "MIDI Remote");
         var drivers = Path.Combine(midi, "Driver Scripts");
-        return new CubasePaths(_root, state, Path.Combine(state, "backups"), Path.Combine(_root, "Cubase 15_64"),
+        var preferences = Path.Combine(_root, preferencesFolder);
+        return new CubasePaths(_root, state, Path.Combine(state, "backups"), preferences,
             midi, drivers, Path.Combine(drivers, "Local"), Path.Combine(midi, "User Settings"),
-            Path.Combine(drivers, "Local", "CBMCP", "CompleteBridge"), Path.Combine(_root, "Cubase 15_64", "Key Commands.xml"));
+            Path.Combine(drivers, "Local", "CBMCP", "CompleteBridge"), Path.Combine(preferences, "Key Commands.xml"));
     }
 
     private static void Write(string path, string value)

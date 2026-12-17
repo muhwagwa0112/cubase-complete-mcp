@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using CubaseCompleteMcp.Core;
 
 namespace CubaseCompleteMcp.Broker;
 
@@ -12,9 +13,7 @@ public sealed class CubaseProcessInspector : IHostProcessProbe
 {
     public CubaseProcessState Inspect()
     {
-        var process = Process.GetProcessesByName("Cubase15")
-            .OrderByDescending(TryReadStartTime)
-            .FirstOrDefault();
+        var process = CubaseInstallationResolver.FindLatestRunningProcess();
         if (process is null)
         {
             return new CubaseProcessState(false, null, null, null, IntPtr.Zero, null);
