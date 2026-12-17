@@ -266,7 +266,23 @@ public sealed partial class CubaseController
                 var closed = _ui.IsDialogOpen(dialog) ? await _ui.CancelDialogAsync(dialog, cancellationToken).ConfigureAwait(false) : null;
                 if (closed is not null) log.Add(closed.Ok ? "export_dialog_cancelled" : "export_dialog_left_open", closed.Evidence);
                 return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui",
-                    configure.ErrorCode, configure.Message + " No export was started.");
+                    ExportConfigurationErrorCode(configure), configure.Message + " No export was started.");
+            }
+            // Re-check the requested target after the dialog work, immediately before the final write command. This
+            // catches a planned-absent file that appeared meanwhile and an approved overwrite target that changed.
+            if (file.Exists ? !WorkflowPathPolicy.IsUnchanged(file) : File.Exists(file.Path))
+            {
+                var code = file.Exists ? ErrorCodes.FileChanged : ErrorCodes.FileExists;
+                var message = file.Exists
+                    ? "The approved export overwrite target changed before Perform Audio Export. No export was started; the existing file was left untouched."
+                    : "The export target appeared after planning and before Perform Audio Export. No export was started; the existing file was left untouched.";
+                log.Add("export_target_changed", new JsonObject { ["code"] = code, ["path"] = file.Path });
+                if (_ui.IsDialogOpen(dialog))
+                {
+                    var closed = await _ui.CancelDialogAsync(dialog, cancellationToken).ConfigureAwait(false);
+                    log.Add(closed.Ok ? "export_dialog_cancelled" : "export_dialog_left_open", closed.Evidence);
+                }
+                return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui", code, message);
             }
             // "Perform Audio Export" runs the export of the open dialog with the settings just read back.
             var perform = await _driver.SendAsync("command.execute", new JsonObject { ["id"] = context.Plan.Targets["perform_command"]!.GetValue<string>() },
@@ -362,6 +378,15 @@ public sealed partial class CubaseController
     internal static bool IsActivationQuestion(string text) =>
         (text.Contains("activate", StringComparison.OrdinalIgnoreCase) || text.Contains("활성화", StringComparison.Ordinal))
         && !text.Contains("save", StringComparison.OrdinalIgnoreCase) && !text.Contains("저장", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The UI adapter supplies the detailed reading code in its evidence; the legacy UiStageResult code remains a
+    /// fallback so a mismatch can never hide a PATH_UNVERIFIED or conflicting-OCR refusal.
+    /// </summary>
+    private static string ExportConfigurationErrorCode(UiStageResult configure) =>
+        configure.Evidence?["error_code"]?.GetValue<string>()
+        ?? configure.ErrorCode
+        ?? ExportDialogReading.SettingsMismatchCode;
 
     private sealed record FileObservation(bool Ok, FileIdentity? Identity);
 

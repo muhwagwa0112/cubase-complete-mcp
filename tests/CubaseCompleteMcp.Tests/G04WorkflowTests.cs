@@ -307,6 +307,140 @@ public sealed class G04WorkflowTests
     }
 
     [Fact]
+    public async Task WFL09_UnverifiedExportPath_StopsBeforePerformAndLeavesUnrequestedFileAlone()
+    {
+        using var harness = new ControllerHarness();
+        var requestedDirectory = FixtureDirectory(harness);
+        var actualDirectory = FixtureDirectory(harness);
+        var requestedPath = Path.Combine(requestedDirectory, "acceptance.wav");
+        var unrequestedPath = Path.Combine(actualDirectory, "acceptance.wav");
+        var sentinel = new byte[] { 0x5A, 0x5A, 0x5A };
+        File.WriteAllBytes(unrequestedPath, sentinel);
+        harness.Ui.ExportDirectoryOverride = actualDirectory;
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) =>
+        {
+            performCalls++;
+            File.WriteAllBytes(Path.Combine(harness.Ui.ExportDirectory!, harness.Ui.ExportDialogName + ".wav"), Wav(2.0));
+            return true;
+        };
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = requestedPath, ["expected_duration_seconds"] = 2.0
+        });
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.Error!.Code);
+        Assert.Equal(ExecutionState.NotApplied, result.ExecutionState);
+        Assert.Equal(0, performCalls);
+        Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute")); // opened the dialog only; no Perform
+        Assert.Equal(sentinel, File.ReadAllBytes(unrequestedPath));
+        Assert.False(File.Exists(requestedPath));
+    }
+
+    [Fact]
+    public async Task WFL10_ConflictingOcrPasses_AreRefusedBeforePerform()
+    {
+        using var harness = new ControllerHarness();
+        var directory = FixtureDirectory(harness);
+        var path = Path.Combine(directory, "conflict.wav");
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) => { performCalls++; return true; };
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        // Mimic the production UI adapter: its legacy UiStageResult code says mismatch, while the detailed reading
+        // evidence carries PATH_UNVERIFIED. The workflow must propagate the specific refusal.
+        harness.Ui.OnExportRead = () => UiStageResult.Failure("export_read", ExportDialogReading.SettingsMismatchCode,
+            "path OCR passes conflict", new JsonObject
+            {
+                ["only_name_differs"] = false, ["error_code"] = ExportDialogReading.PathUnverifiedCode
+            });
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = path, ["expected_duration_seconds"] = 2.0
+        });
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.Error!.Code);
+        Assert.Contains("conflict", result.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(ExecutionState.NotApplied, result.ExecutionState);
+        Assert.Equal(0, performCalls);
+        Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute"));
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task WFL11_OverwriteTargetIsRecheckedImmediatelyBeforePerform()
+    {
+        using var harness = new ControllerHarness();
+        var directory = FixtureDirectory(harness);
+        var path = Path.Combine(directory, "Race.wav");
+        File.WriteAllBytes(path, [1, 2, 3, 4]);
+        harness.Ui.ExportDialogName = "Race";
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) =>
+        {
+            performCalls++;
+            File.WriteAllBytes(path, Wav(2.0));
+            return true;
+        };
+        // It changes after the early pre-dialog identity check and after the settings read.
+        harness.Ui.AfterExportRead = () => File.WriteAllBytes(path, [9, 9, 9]);
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        var args = new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = path, ["expected_duration_seconds"] = 2.0, ["overwrite"] = true
+        };
+        var proposal = await harness.SendAsync("project", (JsonObject)args.DeepClone());
+        Assert.Equal(ResultStatus.RequiresConfirmation, proposal.Status);
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", (JsonObject)args.DeepClone(),
+            proposal.Data!["confirmation_id"]!.GetValue<string>());
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal(ErrorCodes.FileChanged, result.Error!.Code);
+        Assert.Equal(ExecutionState.NotApplied, result.ExecutionState);
+        Assert.Equal(0, performCalls);
+        Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute")); // dialog open only
+        Assert.Equal(new byte[] { 9, 9, 9 }, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task WFL12_FileThatAppearsAfterPlanning_IsNotOverwrittenByExport()
+    {
+        using var harness = new ControllerHarness();
+        var directory = FixtureDirectory(harness);
+        var path = Path.Combine(directory, "late.wav");
+        harness.Ui.ExportDialogName = "late";
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) => { performCalls++; return true; };
+        harness.Ui.AfterExportRead = () => File.WriteAllBytes(path, [7, 7]);
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = path, ["expected_duration_seconds"] = 2.0
+        });
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal(ErrorCodes.FileExists, result.Error!.Code);
+        Assert.Equal(ExecutionState.NotApplied, result.ExecutionState);
+        Assert.Equal(0, performCalls);
+        Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute"));
+        Assert.Equal(new byte[] { 7, 7 }, File.ReadAllBytes(path));
+    }
+
+    [Fact]
     public async Task WFL08_DeclinedOverwriteCancelsOnlyTheOwnDialogAndDeletesNothing()
     {
         using var harness = new ControllerHarness();

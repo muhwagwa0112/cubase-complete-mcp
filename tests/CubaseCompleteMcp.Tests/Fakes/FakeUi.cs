@@ -154,16 +154,51 @@ public sealed class FakeUi : IWorkflowUi
     public string ExportDialogName { get; set; } = "acceptance";
     /// <summary>False models format, rate, depth or path that differ from the request.</summary>
     public bool ExportFormatMatches { get; set; } = true;
+    /// <summary>The directory actually selected in the dialog; null means it equals the requested directory.</summary>
+    public string? ExportDirectoryOverride { get; set; }
+    public Func<UiStageResult?>? OnExportRead { get; set; }
+    public Action? AfterExportRead { get; set; }
     public string? ExportDirectory { get; private set; }
 
     public Task<UiStageResult> ReadExportSettingsAsync(UiDialogRef dialog, string directory, string fileName, CancellationToken cancellationToken)
     {
         Actions.Add("export_read:" + ExportDialogName);
-        ExportDirectory = directory;
-        var nameMatches = ExportDialogName == fileName;
-        if (ExportFormatMatches && nameMatches) return Task.FromResult(UiStageResult.Success("export_read"));
-        return Task.FromResult(UiStageResult.Failure("export_read", "EXPORT_SETTINGS_MISMATCH", "settings differ",
-            new JsonObject { ["only_name_differs"] = ExportFormatMatches && !nameMatches }));
+        var actualDirectory = ExportDirectoryOverride ?? directory;
+        ExportDirectory = actualDirectory;
+        var pathMatches = SameDirectory(actualDirectory, directory);
+        var nameMatches = string.Equals(ExportDialogName + ".wav", fileName + ".wav", StringComparison.OrdinalIgnoreCase);
+        UiStageResult result;
+        if (ExportFormatMatches && pathMatches && nameMatches)
+        {
+            result = UiStageResult.Success("export_read");
+        }
+        else
+        {
+            var code = pathMatches ? ExportDialogReading.SettingsMismatchCode : ExportDialogReading.PathUnverifiedCode;
+            result = UiStageResult.Failure("export_read", code, "settings differ",
+                new JsonObject
+                {
+                    ["only_name_differs"] = ExportFormatMatches && pathMatches && !nameMatches,
+                    ["error_code"] = code
+                });
+        }
+        if (OnExportRead?.Invoke() is { } overridden) result = overridden;
+        AfterExportRead?.Invoke();
+        return Task.FromResult(result);
+    }
+
+    private static bool SameDirectory(string actual, string expected)
+    {
+        try
+        {
+            var left = Path.TrimEndingDirectorySeparator(Path.GetFullPath(actual));
+            var right = Path.TrimEndingDirectorySeparator(Path.GetFullPath(expected));
+            return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
     }
 
     public Task<UiStageResult> CommitExportNameAsync(UiDialogRef dialog, string fileName, CancellationToken cancellationToken)

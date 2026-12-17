@@ -4,18 +4,19 @@ using CubaseCompleteMcp.Broker;
 namespace CubaseCompleteMcp.Tests;
 
 /// <summary>
-/// Read-back of Cubase 15's Export Audio Mixdown settings from OCR lines. The lines below are what Windows OCR (Korean
-/// profile, 2x upscale) recognized from the live dialog on Cubase 15.0.30, spacing and l/I confusions included.
+/// Read-back of Cubase 15's Export Audio Mixdown settings from OCR lines. The fixture models Windows OCR (Korean
+/// profile): labels retain common l/I confusions, while accepted values must be complete and exact.
 /// </summary>
 public sealed class ExportDialogReadingTests
 {
     private const string Directory = @"C:\Users\lufth\AppData\Local\CubaseCompleteMCP\Acceptance\fx-b2ab6e4c8c03364d\Mixdown";
+    private const string TruncatedDirectory = @"C:\Users\lufth\AppData\Local\CubaseCompleteMCP\Acceptance\fx-b2...";
 
     private static JsonObject Line(string text, double x, double y) =>
         new() { ["text"] = text, ["words"] = new JsonArray(new JsonObject { ["text"] = text.Split(' ')[0], ["x"] = x, ["y"] = y, ["width"] = 40, ["height"] = 12 }) };
 
-    private static JsonArray LiveDialog(string fileType = "Wave", string rate = "48.0 kHz", string bits = "24 bit", string preview = "accepta nce.wav",
-        string path = @"C:\Users\I ufth\App Data\Loca l\CubaseCom pIeteM CP\Acceptance\fx- b2...") => new(
+    private static JsonArray LiveDialog(string fileType = "Wave", string rate = "48.0 kHz", string bits = "24 bit", string preview = "acceptance.wav",
+        string path = Directory) => new(
         Line("Name", 377, 101), Line("acceptance", 501, 101),
         Line("Path", 377, 130), Line(path, 501, 130),
         Line("Prevlew", 377, 161), Line(preview, 501, 161),
@@ -25,18 +26,76 @@ public sealed class ExportDialogReadingTests
         Line("lnsert Broadcast Wave Chunk", 677, 263), Line("Left Locator Position", 54, 550));
 
     [Fact]
-    public void LiveOcrOfAMatchingDialog_IsAccepted()
+    public void FullExactOcrOfAMatchingDialog_IsAccepted()
     {
         var result = ExportDialogReading.Verify(LiveDialog(), Directory, "acceptance");
         Assert.True(result.Ok, result.Message);
-        Assert.Equal("accepta nce.wav", result.Evidence["preview"]!["read"]!.GetValue<string>());
+        Assert.Equal("acceptance.wav", result.Evidence["preview"]!["read"]!.GetValue<string>());
         Assert.Equal("Wave", result.Evidence["file_type"]!["read"]!.GetValue<string>()); // not the "Insert Broadcast Wave Chunk" label
+        Assert.Null(result.ErrorCode);
+    }
+
+    [Fact]
+    public void TruncatedPath_IsRefusedBeforeExport()
+    {
+        var result = ExportDialogReading.Verify(LiveDialog(path: TruncatedDirectory), Directory, "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.ErrorCode);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.Evidence["error_code"]!.GetValue<string>());
+        Assert.Contains("path", result.Message!, StringComparison.Ordinal);
+        Assert.Contains("truncated", result.Message!, StringComparison.OrdinalIgnoreCase);
+        Assert.False(result.OnlyNameDiffers);
+    }
+
+    [Fact]
+    public void FullSiblingDirectoryWithTheSamePrefix_IsNotApproved()
+    {
+        var result = ExportDialogReading.Verify(LiveDialog(path: @"C:\Mixdown\Mix_B"), @"C:\Mixdown\Mix_A", "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.ErrorCode);
+        Assert.Contains("path", result.Message!, StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("MPEG 1 Layer 3", "48.0 kHz", "24 bit", "accepta nce.wav", "file_type")]
-    [InlineData("Wave", "44.1 kHz", "24 bit", "accepta nce.wav", "sample_rate")]
-    [InlineData("Wave", "48.0 kHz", "32 bit float", "accepta nce.wav", "bit_depth")]
+    [InlineData(@"C:\Mixdown\Mix1", @"C:\Mixdown\Mixl")]
+    [InlineData(@"C:\Mixdown\Mix0", @"C:\Mixdown\MixO")]
+    [InlineData(@"C:\Mixdown\Mix A", @"C:\Mixdown\MixA")]
+    public void ConfusableOrWhitespaceOnlyPath_IsNotApproved(string requestedDirectory, string shownDirectory)
+    {
+        var result = ExportDialogReading.Verify(LiveDialog(path: shownDirectory), requestedDirectory, "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.ErrorCode);
+        Assert.Contains("path", result.Message!, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Mix1", "Mixl")]
+    [InlineData("Mix0", "MixO")]
+    [InlineData("Mix A", "MixA")]
+    [InlineData("acceptance", "accepta nce")]
+    public void ConfusableOrSpacedPreview_IsNotApproved(string requestedName, string shownName)
+    {
+        var result = ExportDialogReading.Verify(LiveDialog(preview: shownName + ".wav"), Directory, requestedName);
+        Assert.False(result.Ok);
+        Assert.Contains("preview", result.Message!, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Waveform", "48.0 kHz", "24 bit", "acceptance.wav", "file_type")]
+    [InlineData("Wave", "48.0 kHz (resampled)", "24 bit", "acceptance.wav", "sample_rate")]
+    [InlineData("Wave", "48.0 kHz", "24 b1t", "acceptance.wav", "bit_depth")]
+    public void OCRTolerantSettingVariants_AreRefusedAndNamed(string fileType, string rate, string bits, string preview, string field)
+    {
+        var result = ExportDialogReading.Verify(LiveDialog(fileType, rate, bits, preview), Directory, "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.SettingsMismatchCode, result.ErrorCode);
+        Assert.Contains(field, result.Message!, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("MPEG 1 Layer 3", "48.0 kHz", "24 bit", "acceptance.wav", "file_type")]
+    [InlineData("Wave", "44.1 kHz", "24 bit", "acceptance.wav", "sample_rate")]
+    [InlineData("Wave", "48.0 kHz", "32 bit float", "acceptance.wav", "bit_depth")]
     [InlineData("Wave", "48.0 kHz", "24 bit", "other.wav", "preview")]
     public void AnyDifferingSetting_IsRefusedAndNamed(string fileType, string rate, string bits, string preview, string field)
     {
@@ -46,25 +105,55 @@ public sealed class ExportDialogReadingTests
     }
 
     [Fact]
-    public void AFieldMissedInOnePass_IsAcceptedFromAnotherPass()
+    public void AFieldMissedInOnePass_IsAcceptedOnlyWhenEveryOtherReadAgrees()
     {
-        // Live 2026-10-16: at 2x the preview "mixdown.wav" was not recognized at all, at 2.5x it was.
-        var missed = LiveDialog(preview: "accepta nce.wav");
-        missed.Remove(missed.Single(line => line!["text"]!.GetValue<string>() == "accepta nce.wav"));
-        Assert.False(ExportDialogReading.Verify(missed, Directory, "mixdown").Ok);
-        var result = ExportDialogReading.Verify(new List<JsonArray> { missed, LiveDialog(preview: "mixdown.wav") }, Directory, "mixdown");
+        // Live 2026-10-16: at 2x the preview was not recognized at all, at 2.5x it was. A missing read is not a
+        // contradiction; only exact agreement among all non-missing reads is accepted.
+        var missed = LiveDialog();
+        missed.Remove(missed.Single(line => line!["text"]!.GetValue<string>() == "acceptance.wav"));
+        Assert.False(ExportDialogReading.Verify(missed, Directory, "acceptance").Ok);
+        var result = ExportDialogReading.Verify(new List<JsonArray> { missed, LiveDialog() }, Directory, "acceptance");
         Assert.True(result.Ok, result.Message);
         Assert.Equal(1, result.Evidence["preview"]!["pass"]!.GetValue<int>());
-        // A pass that reads another name does not outvote nothing: no pass reads the expected value.
-        Assert.False(ExportDialogReading.Verify(new List<JsonArray> { missed, LiveDialog(preview: "other.wav") }, Directory, "mixdown").Ok);
+        Assert.False(ExportDialogReading.Verify(new List<JsonArray> { missed, LiveDialog(preview: "other.wav") }, Directory, "acceptance").Ok);
+    }
+
+    [Fact]
+    public void ConflictingPathPasses_AreRefusedWithPathUnverified()
+    {
+        var result = ExportDialogReading.Verify(
+            new List<JsonArray> { LiveDialog(), LiveDialog(path: @"C:\Other\Mixdown") }, Directory, "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.ErrorCode);
+        Assert.True(result.Evidence["path"]!["conflict"]!.GetValue<bool>());
+        Assert.Contains("path", result.Message!, StringComparison.Ordinal);
+        Assert.Contains("conflict", result.Message!, StringComparison.OrdinalIgnoreCase);
+        Assert.False(result.OnlyNameDiffers);
+    }
+
+    [Fact]
+    public void ConflictingSettingPasses_AreRefusedInsteadOfBeingOutvoted()
+    {
+        var result = ExportDialogReading.Verify(
+            new List<JsonArray> { LiveDialog(), LiveDialog(fileType: "MPEG 1 Layer 3") }, Directory, "acceptance");
+        Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.SettingsConflictCode, result.ErrorCode);
+        Assert.True(result.Evidence["file_type"]!["conflict"]!.GetValue<bool>());
+        Assert.Contains("file_type", result.Message!, StringComparison.Ordinal);
+        Assert.Contains("conflict", result.Message!, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void OnlyAnotherFileName_IsReportedSoTheNameCanBeSet()
     {
-        Assert.True(ExportDialogReading.Verify(LiveDialog(preview: "other.wav"), Directory, "acceptance").OnlyNameDiffers);
+        var other = ExportDialogReading.Verify(LiveDialog(preview: "other.wav"), Directory, "acceptance");
+        Assert.False(other.Ok);
+        Assert.True(other.OnlyNameDiffers);
         Assert.False(ExportDialogReading.Verify(LiveDialog(rate: "44.1 kHz", preview: "other.wav"), Directory, "acceptance").OnlyNameDiffers);
         Assert.False(ExportDialogReading.Verify(LiveDialog(), Directory, "acceptance").OnlyNameDiffers);
+        // One pass reading the requested name and another a different name is a conflict, not permission to rename.
+        Assert.False(ExportDialogReading.Verify(
+            new List<JsonArray> { LiveDialog(), LiveDialog(preview: "other.wav") }, Directory, "acceptance").OnlyNameDiffers);
     }
 
     [Fact]
@@ -72,6 +161,7 @@ public sealed class ExportDialogReadingTests
     {
         var result = ExportDialogReading.Verify(LiveDialog(path: @"C:\Users\lufth\Desktop\New York"), Directory, "acceptance");
         Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.ErrorCode);
         Assert.Contains("path", result.Message!, StringComparison.Ordinal);
     }
 
@@ -82,6 +172,7 @@ public sealed class ExportDialogReadingTests
         lines.Remove(lines.Single(line => line!["text"]!.GetValue<string>() == "24 bit")); // the Bit Depth value was not recognized
         var result = ExportDialogReading.Verify(lines, Directory, "acceptance");
         Assert.False(result.Ok);
+        Assert.Equal(ExportDialogReading.SettingsMismatchCode, result.ErrorCode);
         Assert.Contains("bit_depth could not be read", result.Message!, StringComparison.Ordinal);
     }
 }
