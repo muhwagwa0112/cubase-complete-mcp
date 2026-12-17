@@ -35,6 +35,18 @@ public sealed class G04WorkflowTests
         return directory;
     }
 
+    private static JsonObject ExportOcrLine(string text, double x, double y) =>
+        new() { ["text"] = text, ["words"] = new JsonArray(new JsonObject { ["text"] = text.Split(' ')[0], ["x"] = x, ["y"] = y, ["width"] = 40, ["height"] = 12 }) };
+
+    private static JsonArray ExportOcrPass(string directory, string fileName, string? actualDirectory = null,
+        string fileType = "Wave", string rate = "48.0 kHz", string bits = "24 bit") => new(
+        ExportOcrLine("Name", 377, 101), ExportOcrLine(fileName, 501, 101),
+        ExportOcrLine("Path", 377, 130), ExportOcrLine(actualDirectory ?? directory, 501, 130),
+        ExportOcrLine("Preview", 377, 161), ExportOcrLine(fileName + ".wav", 501, 161),
+        ExportOcrLine("File Type", 377, 262), ExportOcrLine(fileType, 501, 263),
+        ExportOcrLine("Sample Rate", 376, 292), ExportOcrLine(rate, 501, 293),
+        ExportOcrLine("Bit Depth", 377, 322), ExportOcrLine(bits, 501, 323));
+
     [Fact]
     public async Task WFL01_CreateDeliversNameAndObservesTheNewTarget_RenameTouchesOnlyThePlannedTrack()
     {
@@ -438,6 +450,76 @@ public sealed class G04WorkflowTests
         Assert.Equal(0, performCalls);
         Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute"));
         Assert.Equal(new byte[] { 7, 7 }, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task WFL13_LaterConflictingExportOcrPass_IsCollectedAndPreventsPerform()
+    {
+        using var harness = new ControllerHarness();
+        var directory = FixtureDirectory(harness);
+        var otherDirectory = FixtureDirectory(harness);
+        var path = Path.Combine(directory, "mix.wav");
+        harness.Ui.ExportDialogName = "mix";
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) =>
+        {
+            performCalls++;
+            File.WriteAllBytes(Path.Combine(harness.Ui.ExportDirectory!, harness.Ui.ExportDialogName + ".wav"), Wav(2.0));
+            return true;
+        };
+        var expectedPass = ExportOcrPass(directory, "mix");
+        var conflictingPass = ExportOcrPass(directory, "mix", actualDirectory: otherDirectory);
+        harness.Ui.ExportOcrPasses = new List<JsonArray> { expectedPass, conflictingPass, expectedPass, expectedPass };
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = path, ["expected_duration_seconds"] = 2.0
+        });
+
+        Assert.Equal(ResultStatus.Error, result.Status);
+        Assert.Equal(ExportDialogReading.PathUnverifiedCode, result.Error!.Code);
+        Assert.Contains("conflict", result.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(ExecutionState.NotApplied, result.ExecutionState);
+        Assert.Equal(0, performCalls);
+        Assert.Equal(before + 1, harness.Driver.WriteCount("command.execute")); // dialog opened; Perform was never sent
+        Assert.False(File.Exists(path));
+        Assert.Equal([2.0, 2.5, 3.0, 4.0], harness.Ui.ExportOcrScales);
+    }
+
+    [Fact]
+    public async Task WFL14_AllExportOcrScalesAgree_ThenExportRunsOnce()
+    {
+        using var harness = new ControllerHarness();
+        var directory = FixtureDirectory(harness);
+        var path = Path.Combine(directory, "mix.wav");
+        harness.Ui.ExportDialogName = "mix";
+        var perform = harness.Catalog.Find("Audio Export", "Perform Audio Export")!.Id;
+        var performCalls = 0;
+        harness.Driver.Commands[perform] = (_, _) =>
+        {
+            performCalls++;
+            File.WriteAllBytes(Path.Combine(harness.Ui.ExportDirectory!, harness.Ui.ExportDialogName + ".wav"), Wav(2.0));
+            return true;
+        };
+        var expectedPass = ExportOcrPass(directory, "mix");
+        harness.Ui.ExportOcrPasses = new List<JsonArray> { expectedPass, expectedPass, expectedPass, expectedPass };
+        harness.Ui.AvailableDialogs.Add(DialogKinds.ExportAudio);
+        var before = harness.Driver.WriteCount("command.execute");
+
+        var result = await harness.SendAsync("project", new JsonObject
+        {
+            ["action"] = "export_audio", ["path"] = path, ["expected_duration_seconds"] = 2.0
+        });
+
+        Assert.Equal(ResultStatus.Ok, result.Status);
+        Assert.Equal(ExecutionState.Applied, result.ExecutionState);
+        Assert.Equal(1, performCalls);
+        Assert.Equal(before + 2, harness.Driver.WriteCount("command.execute")); // open dialog, then one Perform
+        Assert.True(File.Exists(path));
+        Assert.Equal([2.0, 2.5, 3.0, 4.0], harness.Ui.ExportOcrScales);
     }
 
     [Fact]

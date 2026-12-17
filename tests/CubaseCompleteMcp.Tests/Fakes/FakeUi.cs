@@ -158,9 +158,12 @@ public sealed class FakeUi : IWorkflowUi
     public string? ExportDirectoryOverride { get; set; }
     public Func<UiStageResult?>? OnExportRead { get; set; }
     public Action? AfterExportRead { get; set; }
+    /// <summary>Optional raw OCR passes supplied to the real adapter's multi-scale aggregation loop.</summary>
+    public IReadOnlyList<JsonArray>? ExportOcrPasses { get; set; }
+    public List<double> ExportOcrScales { get; } = [];
     public string? ExportDirectory { get; private set; }
 
-    public Task<UiStageResult> ReadExportSettingsAsync(UiDialogRef dialog, string directory, string fileName, CancellationToken cancellationToken)
+    public async Task<UiStageResult> ReadExportSettingsAsync(UiDialogRef dialog, string directory, string fileName, CancellationToken cancellationToken)
     {
         Actions.Add("export_read:" + ExportDialogName);
         var actualDirectory = ExportDirectoryOverride ?? directory;
@@ -168,7 +171,17 @@ public sealed class FakeUi : IWorkflowUi
         var pathMatches = SameDirectory(actualDirectory, directory);
         var nameMatches = string.Equals(ExportDialogName + ".wav", fileName + ".wav", StringComparison.OrdinalIgnoreCase);
         UiStageResult result;
-        if (ExportFormatMatches && pathMatches && nameMatches)
+        if (ExportOcrPasses is { Count: > 0 } plannedPasses)
+        {
+            var passIndex = 0;
+            result = await CubaseUiAutomation.ReadExportSettingsFromCaptureAsync("fake-export-capture", directory, fileName,
+                (_, scale) =>
+                {
+                    ExportOcrScales.Add(scale);
+                    return Task.FromResult(plannedPasses[Math.Min(passIndex++, plannedPasses.Count - 1)]);
+                });
+        }
+        else if (ExportFormatMatches && pathMatches && nameMatches)
         {
             result = UiStageResult.Success("export_read");
         }
@@ -184,7 +197,7 @@ public sealed class FakeUi : IWorkflowUi
         }
         if (OnExportRead?.Invoke() is { } overridden) result = overridden;
         AfterExportRead?.Invoke();
-        return Task.FromResult(result);
+        return result;
     }
 
     private static bool SameDirectory(string actual, string expected)

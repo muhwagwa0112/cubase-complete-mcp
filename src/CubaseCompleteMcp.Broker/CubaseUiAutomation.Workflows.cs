@@ -210,6 +210,27 @@ public sealed partial class CubaseUiAutomation
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr handle);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
 
+    private static readonly double[] ExportOcrScales = [2.0, 2.5, 3.0, 4.0];
+
+    /// <summary>
+    /// Reads every scale pass, even after an earlier pass would have been sufficient on its own. A later pass can
+    /// contradict an earlier one, so no intermediate success is allowed to stop collection before the final decision.
+    /// This pure OCR-pass stage is called by the bound-dialog adapter and can be tested with a fake recognizer.
+    /// </summary>
+    public static async Task<UiStageResult> ReadExportSettingsFromCaptureAsync(string capture, string directory,
+        string fileName, Func<string, double, Task<JsonArray>> recognize)
+    {
+        var passes = new List<JsonArray>();
+        foreach (var scale in ExportOcrScales)
+            passes.Add(await recognize(capture, scale).ConfigureAwait(false));
+        var reading = ExportDialogReading.Verify(passes, directory, fileName);
+        reading.Evidence["capture"] = capture;
+        return reading.Ok
+            ? UiStageResult.Success("export_read", reading.Evidence)
+            : UiStageResult.Failure("export_read", reading.ErrorCode ?? ExportDialogReading.SettingsMismatchCode,
+                reading.Message!, reading.Evidence);
+    }
+
     /// <summary>
     /// Cubase's Export Audio Mixdown dialog exposes no controls to UI Automation or Win32, so its settings are read back
     /// by OCR of the dialog and compared with a 48 kHz/24-bit WAV at the requested directory (Path follows "Use Project
@@ -224,18 +245,7 @@ public sealed partial class CubaseUiAutomation
         var capture = CaptureWindow(owned.Handle, "export-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant());
         if (capture is null) return UiStageResult.Failure("export_read", "EXPORT_SETTINGS_UNREADABLE", "The export dialog could not be captured for read-back.");
         // Short English words on Cubase's grey fields are recognized at some upscales and missed at others.
-        var passes = new List<JsonArray>();
-        ExportDialogReading.Result reading = null!;
-        foreach (var scale in new[] { 2.0, 2.5, 3.0, 4.0 })
-        {
-            passes.Add(await RecognizeTextAsync(capture, scale).ConfigureAwait(false));
-            reading = ExportDialogReading.Verify(passes, directory, fileName);
-            if (reading.Ok) break;
-        }
-        reading.Evidence["capture"] = capture;
-        return reading.Ok
-            ? UiStageResult.Success("export_read", reading.Evidence)
-            : UiStageResult.Failure("export_read", "EXPORT_SETTINGS_MISMATCH", reading.Message!, reading.Evidence);
+        return await ReadExportSettingsFromCaptureAsync(capture, directory, fileName, RecognizeTextAsync).ConfigureAwait(false);
     }
 
     /// <summary>
