@@ -154,9 +154,64 @@ public sealed class McpContractTests
         await tools.Midi();
         var implicitRead = received[1];
         Assert.False(implicitRead.Arguments!.ContainsKey("action"));
+        Assert.True(OperationReplayPolicy.IsProvablyReadOnly(implicitRead));
+        Assert.Null(implicitRead.OperationId);
         var normalized = OperationPlanner.Normalize(implicitRead.Operation, implicitRead.Arguments);
         Assert.Equal("list_documents", normalized.Action);
         Assert.Equal(OperationScope.Read, normalized.Scope);
+    }
+
+    [Fact]
+    public async Task MIDI02_OptionsControlFieldsReachTheBrokerRequest()
+    {
+        const string optionOperationId = "11111111-1111-4111-8111-111111111111";
+        using var options = JsonDocument.Parse("""
+            {
+              "action": "delete_document",
+              "document_id": "midi_test",
+              "operation_id": "11111111-1111-4111-8111-111111111111",
+              "confirmation_id": "options-confirmation"
+            }
+            """);
+        var (tools, received) = Tools();
+        await tools.Midi(options: options.RootElement.Clone());
+        var request = Assert.Single(received);
+        Assert.Equal("midi.compose", request.Operation);
+        Assert.Equal(optionOperationId, request.OperationId);
+        Assert.Equal("options-confirmation", request.ConfirmationId);
+        Assert.False(request.Arguments!.ContainsKey("operation_id"));
+        Assert.False(request.Arguments.ContainsKey("confirmation_id"));
+        Assert.Equal("delete_document", request.Arguments["action"]!.GetValue<string>());
+        Assert.Equal("midi_test", request.Arguments["document_id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task MIDI02_TopLevelControlFieldsOverrideOptionsIndependently()
+    {
+        const string optionOperationId = "22222222-2222-4222-8222-222222222222";
+        const string topOperationId = "33333333-3333-4333-8333-333333333333";
+        using var options = JsonDocument.Parse("""
+            {
+              "operation_id": "22222222-2222-4222-8222-222222222222",
+              "confirmation_id": "options-confirmation"
+            }
+            """);
+        var (tools, received) = Tools();
+        await tools.Midi("delete_document", document_id: "midi_top", operation_id: topOperationId,
+            confirmation_id: "top-confirmation", options: options.RootElement.Clone());
+        var overridden = received[0];
+        Assert.Equal(topOperationId, overridden.OperationId);
+        Assert.Equal("top-confirmation", overridden.ConfirmationId);
+        Assert.False(overridden.Arguments!.ContainsKey("operation_id"));
+        Assert.False(overridden.Arguments.ContainsKey("confirmation_id"));
+
+        await tools.Midi("delete_document", document_id: "midi_top", confirmation_id: "top-confirmation",
+            options: options.RootElement.Clone());
+        var mixed = received[1];
+        Assert.Equal(optionOperationId, mixed.OperationId);
+        Assert.Equal("top-confirmation", mixed.ConfirmationId);
+        Assert.False(mixed.Arguments!.ContainsKey("operation_id"));
+        Assert.False(mixed.Arguments.ContainsKey("confirmation_id"));
     }
 
     [Fact]

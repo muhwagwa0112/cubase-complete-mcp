@@ -92,7 +92,7 @@ public static class OperationReplayPolicy
             && request.Arguments?["operations"] is null;
         if (operation is "ui.invoke" or "command") return false;
         var action = request.Arguments?["action"]?.GetValue<string>()?.Trim().ToLowerInvariant();
-        if (action is null) return operation is "project" or "transport" or "mixer" or "track" or "plugin" or "direct";
+        if (action is null) return operation is "project" or "transport" or "mixer" or "track" or "plugin" or "direct" or "midi.compose";
         return ReadActions.Contains(action);
     }
 

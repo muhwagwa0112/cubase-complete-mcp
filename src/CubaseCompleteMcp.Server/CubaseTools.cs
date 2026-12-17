@@ -95,11 +95,16 @@ public sealed class CubaseTools(BrokerClient broker)
     public Task<JsonNode> Midi([Description("Action to perform. Defaults to list_documents when omitted from both action and options. Values: " + MidiActionValues + ".")] string? action = null, string? document_id = null,
         string? track_id = null, string? part_id = null, string? name = null, string? path = null,
         bool? stop_transport = null, bool? accept_import_options = null, string? operation_id = null,
-        string? confirmation_id = null, [Description("JSON object of action-specific fields, such as events, overwrite, ppq, tempo_bpm, grid_ticks, strength, semitones, start_tick, end_tick, length_ticks, timing_ticks or seed.")] JsonElement? options = null, CancellationToken cancellationToken = default) =>
-        SendAsync("midi.compose", Merge(options, ("action", action), ("document_id", document_id),
+        string? confirmation_id = null, [Description("JSON object of action-specific fields, such as events, overwrite, ppq, tempo_bpm, grid_ticks, strength, semitones, start_tick, end_tick, length_ticks, timing_ticks or seed.")] JsonElement? options = null, CancellationToken cancellationToken = default)
+    {
+        var arguments = Merge(options, ("action", action), ("document_id", document_id),
             ("track_id", track_id), ("part_id", part_id), ("name", name), ("path", path),
-            ("stop_transport", stop_transport), ("accept_import_options", accept_import_options)),
-            confirmation_id, operation_id, cancellationToken);
+            ("stop_transport", stop_transport), ("accept_import_options", accept_import_options));
+        var optionOperationId = TakeControlString(arguments, "operation_id");
+        var optionConfirmationId = TakeControlString(arguments, "confirmation_id");
+        return SendAsync("midi.compose", arguments, confirmation_id ?? optionConfirmationId,
+            operation_id ?? optionOperationId, cancellationToken);
+    }
 
     [McpServerTool(Name = "cubase_project", ReadOnly = false, Destructive = true, OpenWorld = false)]
     [Description("get (project identity), open (existing absolute .cpr; confirmation), save (path of the open project's .cpr; confirmation; verified by the file changing), save_as (absolute .cpr; overwrite=false by default; overwrite=true binds the existing file's size/time/hash into the approval), export_audio (absolute .wav of the current locator range; expected_duration_seconds required; verified as PCM stereo 48 kHz 24-bit within max(20 ms, host_latency_seconds)), new/close (confirmation; not verified). Paths are passed to Cubase's own file dialogs; .cpr files are never edited directly.")]
@@ -183,5 +188,14 @@ public sealed class CubaseTools(BrokerClient broker)
         foreach (var pair in Args(fields).ToArray())
             result[pair.Key] = pair.Value?.DeepClone();
         return result;
+    }
+
+    private static string? TakeControlString(JsonObject arguments, string name)
+    {
+        if (!arguments.TryGetPropertyValue(name, out var node)) return null;
+        arguments.Remove(name);
+        if (node is null) return null;
+        if (node is JsonValue value && value.TryGetValue<string>(out var text)) return text;
+        throw new ArgumentException($"{name} in options must be a string.");
     }
 }
