@@ -43,6 +43,11 @@ new live Cubase acceptance run is still required before treating them as live-va
   preserving nested `manifest.json` entries.
 - Capability search now includes `compare_file`, reports per-section totals/returned/has_more truncation counts and
   accurate support levels; conditional confirmation requirements for overwrite/stop-import are described.
+- Selected fixes from the previously unmerged PR #7 are now integrated: DirectAccess/plug-in snapshots have a
+  parameter/time budget with target scoping and continuation offsets; plug-in assignment for heavy instruments is
+  queued to the next idle callback, polled up to 45 s and reports `ASSIGNMENT_PENDING` instead of losing the script;
+  early time-format reports before activation are retained. The old export-preview hunk was deliberately not taken;
+  the stricter strict-OCR contract above remains.
 
 ## 1.0.0 (2026-10-16)
 

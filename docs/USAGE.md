@@ -117,7 +117,9 @@ Ask your agent, or call the tools yourself:
    `import_to_cubase`). See [MIDI composition](midi-composition.md).
 6. **"Put a StudioEQ on the first insert of track B."** → `cubase_plugin action=catalog target_handle=...` lists the
    installed plug-ins with their class UIDs and the slot it read; `action=assign object_id=<slot> plugin_uid=<uid>`
-   loads it and is confirmed only when the slot reports that UID.
+   queues it on the driver's next idle callback and is verified only when the slot reports that UID. Large
+   `cubase_plugin`/`cubase_direct` snapshots are parameter/time-bounded; when truncated, pass the returned
+   `continuation.node_offset` or `parameter_offset` for the next page.
 
 Work in a new or backed-up project while you learn the tools. Changing tools never edit `.cpr` files directly.
 
