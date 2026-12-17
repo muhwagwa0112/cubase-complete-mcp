@@ -364,29 +364,44 @@ public sealed partial class CubaseController
     {
         var query = args["query"]?.GetValue<string>();
         var category = args["category"]?.GetValue<string>();
-        var limit = ReadInt(args["limit"]) ?? 100;
+        var limit = Math.Clamp(ReadInt(args["limit"]) ?? 100, 1, 500);
         bool Matches(params string[] fields) => string.IsNullOrWhiteSpace(query)
             || fields.Any(field => field.Contains(query, StringComparison.OrdinalIgnoreCase));
-        var descriptors = StaticCapabilities()
+        static bool CommandMatches(KeyCommandDescriptor command, string? query, string? category)
+        {
+            if (!string.IsNullOrWhiteSpace(category)
+                && !command.Category.Contains(category, StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.IsNullOrWhiteSpace(query)) return true;
+            return command.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || command.Category.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || command.Id.Equals(query, StringComparison.OrdinalIgnoreCase);
+        }
+        var matchingDescriptors = StaticCapabilities()
             .Where(item => Matches(item.Name, item.Category, item.Id))
             .Where(item => string.IsNullOrWhiteSpace(category) || item.Category.Contains(category, StringComparison.OrdinalIgnoreCase))
-            .Take(Math.Clamp(limit, 1, 500)).ToArray();
+            .ToArray();
+        var descriptors = matchingDescriptors.Take(limit).ToArray();
         var api13Available = ReadBool((_driver.Hello?.Capabilities as JsonObject)?["api_1_3_command_can_perform"]) == true;
-        var commands = (_commands?.Search(query, category, limit) ?? [])
+        var commandCatalog = _commands?.Commands ?? Array.Empty<KeyCommandDescriptor>();
+        var matchingCommands = commandCatalog.Where(command => CommandMatches(command, query, category)).ToArray();
+        var commands = matchingCommands.Take(limit)
             .Select(command => CapabilityRegistry.DescribeCommand(command, api13Available)).ToArray();
-        var directRoots = CapabilityRegistry.DirectRoots()
+        var matchingDirectRoots = CapabilityRegistry.DirectRoots()
             .Where(item => Matches(item.Id, item.Name))
             .Where(item => string.IsNullOrWhiteSpace(category) || "direct".Contains(category, StringComparison.OrdinalIgnoreCase))
-            .Take(Math.Clamp(limit, 1, 500)).ToArray();
-        var uiActions = CapabilityRegistry.UiActions()
+            .ToArray();
+        var directRoots = matchingDirectRoots.Take(limit).ToArray();
+        var matchingUiActions = CapabilityRegistry.UiActions()
             .Where(item => Matches(item.Action, item.Target, item.SupportLevel))
             .Where(item => string.IsNullOrWhiteSpace(category) || "ui".Contains(category, StringComparison.OrdinalIgnoreCase))
-            .Take(Math.Clamp(limit, 1, 500)).ToArray();
-        var midiActions = CapabilityRegistry.MidiCompositionActions()
+            .ToArray();
+        var uiActions = matchingUiActions.Take(limit).ToArray();
+        var matchingMidiActions = CapabilityRegistry.MidiCompositionActions()
             .Where(item => Matches(item.Action, item.Category, item.Description))
             .Where(item => string.IsNullOrWhiteSpace(category) || item.Category.Contains(category, StringComparison.OrdinalIgnoreCase)
                 || "composition".Contains(category, StringComparison.OrdinalIgnoreCase))
-            .Take(Math.Clamp(limit, 1, 500)).ToArray();
+            .ToArray();
+        var midiActions = matchingMidiActions.Take(limit).ToArray();
         var data = new JsonObject
         {
             ["capabilities"] = JsonSerializer.SerializeToNode(descriptors, PipeProtocol.JsonOptions),
@@ -394,8 +409,17 @@ public sealed partial class CubaseController
             ["direct_roots"] = JsonSerializer.SerializeToNode(directRoots, PipeProtocol.JsonOptions),
             ["ui_actions"] = JsonSerializer.SerializeToNode(uiActions, PipeProtocol.JsonOptions),
             ["midi_composition_actions"] = JsonSerializer.SerializeToNode(midiActions, PipeProtocol.JsonOptions),
-            ["command_total"] = _commands?.Commands.Count ?? 0,
-            ["category_total"] = _commands?.CategoryCount ?? 0
+            ["counts"] = new JsonObject
+            {
+                ["capabilities"] = SectionCounts(matchingDescriptors.Length, descriptors.Length),
+                ["commands"] = SectionCounts(matchingCommands.Length, commands.Length),
+                ["direct_roots"] = SectionCounts(matchingDirectRoots.Length, directRoots.Length),
+                ["ui_actions"] = SectionCounts(matchingUiActions.Length, uiActions.Length),
+                ["midi_composition_actions"] = SectionCounts(matchingMidiActions.Length, midiActions.Length)
+            },
+            ["command_total"] = commandCatalog.Count,
+            ["category_total"] = _commands?.CategoryCount ?? 0,
+            ["command_total_scope"] = "full_catalog"
         };
         return BrokerResponse.Success(request.Id, data, "catalog", true, sessionRevision: _driver.Revision,
             executionState: ExecutionState.NotApplicable);
@@ -404,29 +428,45 @@ public sealed partial class CubaseController
     private BrokerResponse AllCapabilities(BrokerRequest request)
     {
         var api13Available = ReadBool((_driver.Hello?.Capabilities as JsonObject)?["api_1_3_command_can_perform"]) == true;
+        var domainCapabilities = StaticCapabilities();
         var commandCapabilities = _commands?.Commands
             .Select(command => CapabilityRegistry.DescribeCommand(command, api13Available)).ToArray() ?? [];
+        var directRoots = CapabilityRegistry.DirectRoots();
+        var uiActions = CapabilityRegistry.UiActions();
+        var midiActions = CapabilityRegistry.MidiCompositionActions();
+        var supportLevels = new[]
+            {
+                domainCapabilities.Select(item => item.SupportLevel),
+                commandCapabilities.Select(item => item.SupportLevel),
+                directRoots.Select(item => item.SupportLevel),
+                uiActions.Select(item => item.SupportLevel),
+                midiActions.Select(item => item.SupportLevel)
+            }
+            .SelectMany(levels => levels)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal);
         var data = new JsonObject
         {
             ["schema_version"] = 3,
             ["summary"] = new JsonObject
             {
-                ["domain_capabilities"] = StaticCapabilities().Length,
+                ["domain_capabilities"] = domainCapabilities.Length,
                 ["command_capabilities"] = commandCapabilities.Length,
                 ["classified_commands"] = commandCapabilities.Count(capability => capability.Classified),
                 ["unclassified_commands"] = commandCapabilities.Count(capability => !capability.Classified),
                 ["unclassified_effective_risk"] = RiskLevel.Confirm.ToString(),
-                ["direct_roots"] = CapabilityRegistry.DirectRoots().Length,
-                ["ui_actions"] = CapabilityRegistry.UiActions().Length,
-                ["midi_composition_actions"] = CapabilityRegistry.MidiCompositionActions().Length,
+                ["direct_roots"] = directRoots.Length,
+                ["ui_actions"] = uiActions.Length,
+                ["midi_composition_actions"] = midiActions.Length,
                 ["api13_available"] = api13Available,
-                ["support_levels"] = "implemented | mock_validated | live_validated | unsupported | blocked_environment; command_backed means the binding exists, not that its effect was verified"
+                ["support_levels"] = string.Join(" | ", supportLevels)
+                    + "; command_backed means the binding exists, not that its effect was verified"
             },
-            ["capabilities"] = JsonSerializer.SerializeToNode(StaticCapabilities(), PipeProtocol.JsonOptions),
+            ["capabilities"] = JsonSerializer.SerializeToNode(domainCapabilities, PipeProtocol.JsonOptions),
             ["commands"] = JsonSerializer.SerializeToNode(commandCapabilities, PipeProtocol.JsonOptions),
-            ["direct_roots"] = JsonSerializer.SerializeToNode(CapabilityRegistry.DirectRoots(), PipeProtocol.JsonOptions),
-            ["ui_actions"] = JsonSerializer.SerializeToNode(CapabilityRegistry.UiActions(), PipeProtocol.JsonOptions),
-            ["midi_composition_actions"] = JsonSerializer.SerializeToNode(CapabilityRegistry.MidiCompositionActions(), PipeProtocol.JsonOptions)
+            ["direct_roots"] = JsonSerializer.SerializeToNode(directRoots, PipeProtocol.JsonOptions),
+            ["ui_actions"] = JsonSerializer.SerializeToNode(uiActions, PipeProtocol.JsonOptions),
+            ["midi_composition_actions"] = JsonSerializer.SerializeToNode(midiActions, PipeProtocol.JsonOptions)
         };
         return BrokerResponse.Success(request.Id, data, "capability_registry", true,
             sessionRevision: _driver.Revision, executionState: ExecutionState.NotApplicable);
@@ -474,6 +514,13 @@ public sealed partial class CubaseController
         !string.IsNullOrWhiteSpace(request.ClientReleaseId)
         && !string.IsNullOrWhiteSpace(_buildIdentity.ReleaseId)
         && !request.ClientReleaseId.Equals(_buildIdentity.ReleaseId, StringComparison.Ordinal);
+
+    private static JsonObject SectionCounts(int totalBeforeLimit, int returned) => new()
+    {
+        ["total_before_limit"] = totalBeforeLimit,
+        ["returned"] = returned,
+        ["has_more"] = totalBeforeLimit > returned
+    };
 
     private static CapabilityDescriptor[] StaticCapabilities() =>
     [

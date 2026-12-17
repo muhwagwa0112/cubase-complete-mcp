@@ -139,14 +139,15 @@ public static class CapabilityRegistry
         new("add_marker", "text", RiskLevel.Low, "full", ["document_id", "track_id", "events"], "Add standard MIDI markers"),
         new("add_lyrics", "text", RiskLevel.Low, "full", ["document_id", "track_id", "events"], "Add standard MIDI lyrics"),
         new("add_events", "event", RiskLevel.Low, "full", ["document_id", "track_id", "events"], "Add any supported channel, meta or SysEx event"),
-        new("quantize", "transform", RiskLevel.Low, "full", ["document_id", "track_id", "grid_ticks"], "Quantize timing/duration with strength and swing"),
+        new("quantize", "transform", RiskLevel.Low, "full", ["document_id", "track_id"], "Quantize timing/duration with strength and swing; grid_ticks defaults to PPQ/4"),
         new("transpose", "transform", RiskLevel.Low, "full", ["document_id", "track_id", "semitones"], "Transpose note and poly-pressure pitches"),
         new("humanize", "transform", RiskLevel.Low, "full", ["document_id", "track_id"], "Deterministically humanize timing and velocity"),
-        new("replace_range", "transform", RiskLevel.Confirm, "full", ["document_id", "track_id", "start_tick", "end_tick"], "Replace all events in a target range"),
-        new("render_file", "file", RiskLevel.Low, "full", ["document_id"], "Render a deterministic Standard MIDI File"),
-        new("export_file", "file", RiskLevel.Low, "full", ["document_id", "path"], "Export a composition to an explicit Standard MIDI File path"),
+        new("replace_range", "transform", RiskLevel.Confirm, "full", ["document_id", "track_id", "start_tick", "end_tick", "events"], "Replace events in the explicit [start_tick, end_tick) range; start_tick, end_tick and events are required"),
+        new("render_file", "file", RiskLevel.Low, "full", ["document_id"], "Render a deterministic Standard MIDI File; overwrite=true with an explicit path requires confirmation"),
+        new("export_file", "file", RiskLevel.Low, "full", ["document_id"], "Export a composition to a Standard MIDI File; path is optional (a deterministic session path is used when omitted), and overwrite=true with an explicit path requires confirmation"),
         new("inspect_file", "file", RiskLevel.None, "full", ["path"], "Decode and inspect a Standard MIDI File"),
         new("import_file", "file", RiskLevel.Low, "full", ["path"], "Decode a Standard MIDI File into a session document"),
-        new("import_to_cubase", "cubase", RiskLevel.Low, "command_and_ui", ["document_id"], "Render and submit a MIDI file through Cubase Import MIDI File")
+        new("compare_file", "file", RiskLevel.None, "full", ["document_id", "path"], "Compare a stored composition with a caller-supplied MIDI file (advisory; not import/export provenance)"),
+        new("import_to_cubase", "cubase", RiskLevel.Low, "command_and_ui", ["document_id"], "Render and submit a MIDI file through Cubase Import MIDI File; Low risk normally, but stop_transport=true requires confirmation")
     ];
 }
