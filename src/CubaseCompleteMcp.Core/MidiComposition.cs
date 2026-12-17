@@ -394,12 +394,7 @@ public sealed class MidiCompositionService
 
     private JsonObject ReplaceRange(JsonObject arguments, string session)
     {
-        var start = RequireExplicitTick(arguments, "start_tick");
-        var end = RequireExplicitTick(arguments, "end_tick");
-        if (end <= start)
-            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires end_tick to be greater than start_tick.");
-        if (!arguments.TryGetPropertyValue("events", out var eventsNode) || eventsNode is not JsonArray source)
-            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires an explicit events array.");
+        var (start, end, source) = ValidateReplaceRangeArguments(arguments);
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
         var removed = target.RemoveAll(item => item.Tick >= start && item.Tick < end);
@@ -410,6 +405,22 @@ public sealed class MidiCompositionService
         var reply = MutationReply(document, null, "range_replaced", source.Count);
         reply["removed"] = removed;
         return reply;
+    }
+
+    /// <summary>
+    /// Validates the destructive range arguments without touching a document. The operation planner calls this before
+    /// asking for confirmation, so a missing or malformed field is an error before approval rather than an uncertain
+    /// post-dispatch result.
+    /// </summary>
+    internal static (long Start, long End, JsonArray Events) ValidateReplaceRangeArguments(JsonObject arguments)
+    {
+        var start = RequireExplicitTick(arguments, "start_tick");
+        var end = RequireExplicitTick(arguments, "end_tick");
+        if (end <= start)
+            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires end_tick to be greater than start_tick.");
+        if (!arguments.TryGetPropertyValue("events", out var eventsNode) || eventsNode is not JsonArray source)
+            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires an explicit events array.");
+        return (start, end, source);
     }
 
     private JsonObject Render(JsonObject arguments, string session)

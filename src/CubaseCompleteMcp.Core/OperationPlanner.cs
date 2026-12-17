@@ -101,6 +101,8 @@ public static class OperationPlanner
                 return Build(family, action, args, OperationScope.Read, RiskLevel.None, true, "Read MIDI composition data.");
             if (!MidiDocumentWrites.Contains(action))
                 throw new PlanException(ErrorCodes.InvalidAction, $"Unsupported MIDI composition action '{action}'.");
+            if (action == "replace_range")
+                _ = MidiCompositionService.ValidateReplaceRangeArguments(args);
             var destructive = action is "delete" or "delete_document" or "remove_track" or "remove_part" or "replace_range"
                 || (action is "render" or "render_file" or "export_file" && args["path"] is not null
                     && args["overwrite"]?.GetValue<bool>() == true);

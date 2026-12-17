@@ -74,8 +74,10 @@ public sealed class CubaseMidiSession : ICubaseDriver
 
     public LoopMidiRuntimeSnapshot InspectLoopMidi()
     {
-        LoopMidiSnapshot = _loopMidi.Inspect(_transport.EnumeratePorts, LoopMidiSnapshot);
-        return LoopMidiSnapshot;
+        // A status read must not overwrite the handshake-owned snapshot: an inspection that began before
+        // EnsureTransportOpenAsync finished could otherwise replace the newer "started_ports_ready" state with
+        // an older observation. Return the fresh view only; LoopMidiSnapshot remains the transport's snapshot.
+        return _loopMidi.Inspect(_transport.EnumeratePorts, LoopMidiSnapshot);
     }
 
     public JsonObject EventState

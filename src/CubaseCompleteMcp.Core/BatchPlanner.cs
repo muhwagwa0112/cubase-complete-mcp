@@ -104,7 +104,13 @@ public sealed record BatchChildResult(
     string? ErrorCode,
     bool MutationSent,
     JsonNode? Response,
-    string? SkippedReason = null);
+    string? SkippedReason = null)
+{
+    /// <summary>Where the child's effect lives: host, document, file or none (read).</summary>
+    public string EffectKind { get; init; } = "read";
+    public bool HostDispatched => MutationSent;
+    public bool AppliedEffect => ExecutionState is Core.ExecutionState.Applied or Core.ExecutionState.PartiallyApplied;
+}
 
 public sealed record BatchSummary(
     ResultStatus Status,
@@ -149,15 +155,15 @@ public static class BatchOutcomeReducer
 
     public static BatchSummary Summarize(int requested, IReadOnlyList<BatchChildResult> results, string stopReason)
     {
+        var executed = results.Where(result => result.SkippedReason is null).ToArray();
         var dispatched = results.Count(result => result.MutationSent);
-        var applied = results.Count(result => result.ExecutionState is ExecutionState.Applied or ExecutionState.PartiallyApplied);
+        var applied = executed.Count(result => result.AppliedEffect);
         var verified = results.Count(result => result.Status == ResultStatus.Ok);
         var unverified = results.Count(result => result.Status == ResultStatus.Unverified);
-        var executed = results.Where(result => result.SkippedReason is null).ToArray();
         var failed = executed.Count(result => result.Status is ResultStatus.Error or ResultStatus.Offline or ResultStatus.Unsupported);
         var notStarted = requested - results.Count(result => result.SkippedReason is null);
         var anyUnknown = results.Any(result => result.ExecutionState == ExecutionState.Unknown);
-        var priorApplied = results.Any(result => result.MutationSent || result.ExecutionState is ExecutionState.Applied or ExecutionState.PartiallyApplied);
+        var priorApplied = executed.Any(result => result.AppliedEffect);
         var failing = executed.LastOrDefault(result => result.Status is ResultStatus.Error or ResultStatus.Offline or ResultStatus.Unsupported);
 
         ResultStatus status;
@@ -170,12 +176,33 @@ public static class BatchOutcomeReducer
             status = !priorApplied && failing?.Status is ResultStatus.Offline or ResultStatus.Unsupported
                 ? failing.Status : ResultStatus.Error;
         }
+        else if (stopReason == "timeout" && priorApplied) { status = ResultStatus.Unverified; outcome = "partially_applied"; }
         else if (verified == requested) { status = ResultStatus.Ok; outcome = "verified"; }
         else { status = ResultStatus.Unverified; outcome = "unverified"; }
 
         var executedCount = results.Count(result => result.SkippedReason is null);
         return new BatchSummary(status, outcome, stopReason,
             stopReason == "completed" ? null : executedCount == 0 ? null : results.Last(result => result.SkippedReason is null).Index,
-            requested, requested, dispatched, applied, verified, unverified, failed, notStarted);
+            requested, results.Count, dispatched, applied, verified, unverified, failed, notStarted);
+    }
+
+    /// <summary>
+    /// Derives the batch-level execution state from what children actually changed. MutationSent is only a host
+    /// dispatch-attempt counter; it is deliberately not evidence that an effect exists.
+    /// </summary>
+    public static string AggregateExecutionState(IReadOnlyList<BatchChildResult> results, string outcome)
+    {
+        var executed = results.Where(result => result.SkippedReason is null).ToArray();
+        if (executed.Any(result => result.ExecutionState == ExecutionState.Unknown)) return ExecutionState.Unknown;
+        if (executed.Any(result => result.ExecutionState == ExecutionState.PartiallyApplied)) return ExecutionState.PartiallyApplied;
+        var applied = executed.Any(result => result.ExecutionState == ExecutionState.Applied);
+        if (applied) return outcome == "partially_applied" ? ExecutionState.PartiallyApplied : ExecutionState.Applied;
+        if (outcome == "verified")
+        {
+            if (executed.Any(result => result.ExecutionState == ExecutionState.NotApplied)) return ExecutionState.NotApplied;
+            if (executed.Length > 0 && executed.All(result => result.ExecutionState == ExecutionState.NotApplicable))
+                return ExecutionState.NotApplicable;
+        }
+        return ExecutionState.NotStarted;
     }
 }

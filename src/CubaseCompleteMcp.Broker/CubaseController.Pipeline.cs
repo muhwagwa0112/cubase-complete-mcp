@@ -71,7 +71,7 @@ public sealed partial class CubaseController
             if (operation.Scope == OperationScope.Read)
                 return await ReadAsync(request, operation, session, cancellationToken).ConfigureAwait(false);
             if (operation.Scope == OperationScope.Document)
-                return DocumentOperation(request, operation, session);
+                return await DocumentOperation(request, operation, session, cancellationToken).ConfigureAwait(false);
             return await HostMutationAsync(request, operation, session, null, cancellationToken).ConfigureAwait(false);
         }
         catch (PlanException error)

@@ -42,7 +42,7 @@ public sealed class StatusContractTests
         Assert.True(data["midi_input_available"]!.GetValue<bool>());
         Assert.True(data["midi_output_available"]!.GetValue<bool>());
         Assert.Equal(2, data["configured_loopmidi_ports"]!.AsArray().Count);
-        Assert.NotEqual("ports_missing", data["connection_state"]!.GetValue<string>());
+        Assert.Equal("cubase_not_running", data["connection_state"]!.GetValue<string>());
     }
 }
 

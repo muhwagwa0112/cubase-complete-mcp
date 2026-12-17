@@ -68,27 +68,101 @@ public sealed partial class CubaseController
             executionState: ExecutionState.NotApplicable);
     }
 
-    private BrokerResponse DocumentOperation(BrokerRequest request, NormalizedOperation operation, string session)
-    {
-        if (operation.Risk == RiskLevel.Confirm)
+    private static string DocumentPlanHash(NormalizedOperation operation) =>
+        CanonicalJson.Hash("document-plan", new JsonObject
         {
-            if (string.IsNullOrWhiteSpace(request.ConfirmationId))
-            {
-                var proposal = _confirmations.Prepare(session, operation.Key, operation.Arguments, operation.Impact);
-                return new BrokerResponse(request.Id, ResultStatus.RequiresConfirmation,
-                    JsonSerializer.SerializeToNode(proposal, PipeProtocol.JsonOptions), null,
-                    new OperationMetadata("safety_policy", false, null, null,
-                        ["No change was made. Commit the same request with confirmation_id."], _driver.Revision),
-                    ExecutionState.NotStarted);
-            }
-            if (!_confirmations.Consume(request.ConfirmationId, session, operation.Key, operation.Arguments))
-                return NotStarted(request, ErrorCodes.ConfirmationMismatch,
-                    "The confirmation is unknown, expired, used, or does not match this exact request.");
+            ["operation"] = operation.Key,
+            ["arguments"] = operation.Arguments.DeepClone()
+        });
+
+    private static string EffectKind(NormalizedOperation operation) => operation.Scope switch
+    {
+        OperationScope.Host => "host",
+        OperationScope.Document when operation.Action is "render" or "render_file" or "export_file" => "file",
+        OperationScope.Document => "document",
+        _ => "read"
+    };
+
+    private async Task<BrokerResponse> DocumentOperation(BrokerRequest request, NormalizedOperation operation,
+        string session, CancellationToken cancellationToken)
+    {
+        var planHash = DocumentPlanHash(operation);
+        var resolvedPlan = new JsonObject
+        {
+            ["scope"] = "document",
+            ["effect_kind"] = EffectKind(operation),
+            ["arguments"] = operation.Arguments.DeepClone()
+        };
+        ConfirmationProposal? proposal = null;
+        if (!string.IsNullOrWhiteSpace(request.ConfirmationId))
+        {
+            var check = _confirmations.Validate(request.ConfirmationId, session, operation.Key, operation.Arguments);
+            if (!check.Ok) return NotStarted(request, check.ErrorCode!, check.Message!);
+            proposal = check.Proposal!;
+            if (proposal.PlanHash is null || !string.Equals(proposal.PlanHash, planHash, StringComparison.Ordinal))
+                return NotStarted(request, ErrorCodes.TargetChanged,
+                    "The approved document plan differs from this request. No local effect was started.");
         }
-        var data = _compositions.Execute(operation.Action, operation.Arguments, session);
-        return BrokerResponse.Success(request.Id, data, "midi_composition+smf", true,
-            warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."],
-            sessionRevision: _driver.Revision, executionState: ExecutionState.Applied);
+        var operationId = ResolveOperationId(request, proposal);
+        request = request with { OperationId = operationId };
+        if (proposal is null)
+        {
+            var begin = _journal.Begin(session, operationId, planHash, operation.Key, resolvedPlan,
+                operation.Risk == RiskLevel.Confirm);
+            var early = JournalShortCircuit(request, begin);
+            if (early is not null) return early;
+            if (operation.Risk == RiskLevel.Confirm)
+            {
+                var prepared = _confirmations.Prepare(session, operation.Key, operation.Arguments, operation.Impact,
+                    operationId, planHash, new JsonObject
+                    {
+                        ["operation"] = operation.Key, ["risk"] = operation.Risk.ToString(),
+                        ["impact"] = operation.Impact, ["arguments"] = operation.Arguments.DeepClone()
+                    });
+                return new BrokerResponse(request.Id, ResultStatus.RequiresConfirmation,
+                    JsonSerializer.SerializeToNode(prepared, PipeProtocol.JsonOptions), null,
+                    new OperationMetadata("safety_policy", false, null, null,
+                        ["No change was made. Commit the same request with confirmation_id (operation_id is kept with the plan)."],
+                        _driver.Revision), ExecutionState.NotStarted, operationId);
+            }
+        }
+
+        BrokerResponse ExecuteUnderLease()
+        {
+            var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? planHash, operation.Key,
+                resolvedPlan, false);
+            var early = JournalShortCircuit(request, begin);
+            if (early is not null) return early;
+            var entry = begin.Entry;
+            if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId))
+                return NotStarted(request, ErrorCodes.ConfirmationUnavailable,
+                    "The approval was already used by another request; no local effect was started.");
+
+            // The durable in-flight record and approval consumption both happen before the first local write.
+            entry = _journal.MarkDispatching(entry);
+            BrokerResponse response;
+            try
+            {
+                var data = _compositions.Execute(operation.Action, operation.Arguments, session);
+                response = BrokerResponse.Success(request.Id, data, "midi_composition+smf", true,
+                    warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."],
+                    sessionRevision: _driver.Revision, executionState: ExecutionState.Applied) with { OperationId = operationId };
+            }
+            catch (Exception error) when (error is PlanException or ArgumentException or InvalidOperationException or IOException
+                or InvalidDataException or JsonException or FormatException or UnauthorizedAccessException or TimeoutException)
+            {
+                response = BrokerResponse.OutcomeUnknown(request.Id,
+                    $"The local document effect failed after it was recorded as dispatching: {error.Message} ({Origin(error)})") with
+                {
+                    OperationId = operationId
+                };
+            }
+            _journal.Complete(entry, response);
+            return response;
+        }
+
+        return await _coordinator.RunExclusiveAsync(operation.Key, () => Task.FromResult(ExecuteUnderLease()),
+            refusal => NotStarted(request, refusal.ErrorCode, refusal.Message), cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<BrokerResponse> TrackListAsync(BrokerRequest request, string session, CancellationToken cancellationToken)
@@ -235,7 +309,8 @@ public sealed partial class CubaseController
         var restartRequired = process.Running && !driverOnline && runtime is { PortsAvailable: true, StartedByBroker: true };
         var hello = _driver.Hello;
         var contractOk = driverOnline && hello?.ContractVersion == CubaseConstants.DriverContractVersion;
-        var connectionState = driverOnline ? contractOk ? "ready" : "driver_contract_mismatch"
+        var connectionState = !process.Running ? "cubase_not_running"
+            : driverOnline ? contractOk ? "ready" : "driver_contract_mismatch"
             : runtime?.Installed == false ? "loopmidi_missing"
             : runtime?.AutostartResult is "invalid_executable" or "loopmidi_start_failed" ? "loopmidi_start_failed"
             : runtime?.PortsAvailable != true ? "ports_missing"

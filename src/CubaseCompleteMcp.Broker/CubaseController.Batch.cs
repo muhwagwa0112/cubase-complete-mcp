@@ -1,3 +1,4 @@
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -167,38 +168,84 @@ public sealed partial class CubaseController
                     results.Add(skipped);
                     byId[child.Id] = skipped;
                     responses.Add(new JsonObject { ["id"] = child.Id, ["index"] = child.Index, ["skipped"] = "dependency_not_verified" });
+                    if (journalDispatching) entry = _journal.UpdateChildren(entry, responses);
                     continue;
                 }
                 var childOperationId = ChildOperationId(operationId, child.Id);
                 var childRequest = new BrokerRequest($"{request.Id}:{child.Id}", child.OperationName, child.Operation.Arguments,
                     null, session, request.ClientProtocolVersion, request.ClientReleaseId, childOperationId);
                 var childContext = new BatchChildContext(childOperationId, inner.TargetHashes.GetValueOrDefault(child.Id), FirstDispatch);
+                var effectKind = EffectKind(child.Operation);
+                var hasEffect = child.Operation.Scope is OperationScope.Host or OperationScope.Document;
+                var responseIndex = responses.Count;
+                if (hasEffect)
+                {
+                    // Flush the child identity before any effect. If the process dies after the parent becomes
+                    // dispatching, recovery changes this in-flight child to Unknown; a Prepared parent has not
+                    // consumed the approval or started an effect, so recovery drops the marker instead.
+                    responses.Add(new JsonObject
+                    {
+                        ["id"] = child.Id, ["index"] = child.Index, ["operation_id"] = childOperationId,
+                        ["operation"] = child.Operation.Key, ["effect_kind"] = effectKind,
+                        ["state"] = JournalState.Dispatching, ["in_flight"] = true,
+                        ["execution_state"] = null, ["mutation_sent"] = false, ["host_dispatched"] = false,
+                        ["response"] = null
+                    });
+                    entry = _journal.UpdateChildren(entry, responses);
+                }
                 BrokerResponse response;
+                var hostDispatched = false;
                 if (child.Operation.IsHostMutation)
                 {
                     response = await HostMutationAsync(childRequest, child.Operation, session, childContext, timeout.Token).ConfigureAwait(false);
+                    hostDispatched = childContext.Dispatched;
                 }
                 else if (child.Operation.Scope == OperationScope.Document)
                 {
-                    response = BrokerResponse.Success(childRequest.Id, _compositions.Execute(child.Operation.Action, child.Operation.Arguments, session),
-                        "midi_composition+smf", true, executionState: ExecutionState.Applied);
+                    if (!childContext.MarkDispatched())
+                    {
+                        response = NotStarted(childRequest, ErrorCodes.ConfirmationUnavailable,
+                            "The approval was already used by another request; no local effect was started.");
+                    }
+                    else
+                    {
+                        try
+                        {
+                            response = BrokerResponse.Success(childRequest.Id,
+                                _compositions.Execute(child.Operation.Action, child.Operation.Arguments, session),
+                                "midi_composition+smf", true, executionState: ExecutionState.Applied,
+                                warnings: ["Composition documents are session-scoped; render a .mid file for durable interchange."])
+                                with { OperationId = childOperationId };
+                        }
+                        catch (Exception error) when (error is PlanException or ArgumentException or InvalidOperationException or IOException
+                            or InvalidDataException or JsonException or FormatException or UnauthorizedAccessException or TimeoutException)
+                        {
+                            response = BrokerResponse.OutcomeUnknown(childRequest.Id,
+                                $"The local document effect failed after it was recorded as dispatching: {error.Message} ({Origin(error)})")
+                                with { OperationId = childOperationId };
+                        }
+                    }
                 }
                 else
                 {
                     response = await ReadAsync(childRequest, child.Operation, session, timeout.Token).ConfigureAwait(false);
                 }
                 var result = new BatchChildResult(child.Id, child.Index, response.Status,
-                    response.ExecutionState ?? ExecutionState.Unknown, response.Error?.Code, childContext.Dispatched,
-                    JsonSerializer.SerializeToNode(response, PipeProtocol.JsonOptions));
+                    response.ExecutionState ?? ExecutionState.Unknown, response.Error?.Code, hostDispatched,
+                    JsonSerializer.SerializeToNode(response, PipeProtocol.JsonOptions)) { EffectKind = effectKind };
                 results.Add(result);
                 byId[child.Id] = result;
-                responses.Add(new JsonObject
+                var childResult = new JsonObject
                 {
                     ["id"] = child.Id, ["index"] = child.Index, ["operation_id"] = childOperationId,
-                    ["execution_state"] = result.ExecutionState, ["mutation_sent"] = result.MutationSent,
+                    ["operation"] = child.Operation.Key, ["effect_kind"] = effectKind, ["state"] = JournalState.Completed,
+                    ["in_flight"] = false, ["execution_state"] = result.ExecutionState,
+                    ["mutation_sent"] = result.MutationSent, ["host_dispatched"] = result.HostDispatched,
                     ["response"] = result.Response?.DeepClone()
-                });
-                if (journalDispatching) entry = _journal.UpdateChildren(entry, responses);
+                };
+                if (hasEffect) responses[responseIndex] = childResult;
+                else responses.Add(childResult);
+                if (journalDispatching || hasEffect) entry = _journal.UpdateChildren(entry, responses);
                 var (next, reason) = BatchOutcomeReducer.AfterChild(result, batch.ContinueOnUnverified);
                 if (next == BatchOutcomeReducer.Next.Stop) { stopReason = reason; break; }
             }
@@ -206,10 +253,7 @@ public sealed partial class CubaseController
                 && results.Count < batch.Children.Count) stopReason = "timeout";
 
             var summary = BatchOutcomeReducer.Summarize(batch.Children.Count, results, stopReason ?? "completed");
-            var executionState = results.Any(result => result.ExecutionState == ExecutionState.Unknown) ? ExecutionState.Unknown
-                : summary.Dispatched == 0 ? ExecutionState.NotStarted
-                : summary.Outcome == "partially_applied" ? ExecutionState.PartiallyApplied
-                : ExecutionState.Applied;
+            var executionState = BatchOutcomeReducer.AggregateExecutionState(results, summary.Outcome);
             var data = new JsonObject
             {
                 ["responses"] = responses,
@@ -220,6 +264,10 @@ public sealed partial class CubaseController
                 ["evaluated_count"] = summary.Evaluated,
                 ["dispatched_count"] = summary.Dispatched,
                 ["applied_count"] = summary.Applied,
+                ["effect_applied_count"] = summary.Applied,
+                ["host_dispatched_count"] = summary.Dispatched,
+                ["local_effect_count"] = results.Count(result => result.SkippedReason is null && result.AppliedEffect
+                    && result.EffectKind is "document" or "file"),
                 ["verified_count"] = summary.Verified,
                 ["unverified_count"] = summary.Unverified,
                 ["failed_count"] = summary.Failed,
