@@ -116,15 +116,17 @@ The import is causal: it must prove that *this* import created the tracks it rep
 3. The Import MIDI File command is sent once; at most one File > Import > MIDI File menu fallback is used; the whole workflow is bounded to 30 seconds. With `accept_import_options=false` the options dialog is left for the user (`IMPORT_OPTIONS_PENDING`).
 4. Only new channel identities with the exact tagged titles count. Pre-existing tracks with the original names are never adopted.
 
-Verification levels:
+MCP-reported import levels are `submitted` (file handed to Cubase, tagged targets not all observed) and
+`targets_observed` (every tagged track observed as a new identity with handles). Both remain `Unverified` with
+`IMPORT_CAUSALITY_UNPROVEN`: MIDI Remote cannot read parts or events, and no later step promotes an import to a
+verified content round trip.
 
-| level | evidence | reported status |
-|---|---|---|
-| `submitted` | file handed to Cubase's dialog, tagged targets not all observed | `Unverified`, `IMPORT_CAUSALITY_UNPROVEN` |
-| `targets_observed` | every tagged track observed as a new identity, mapped original → created with target handles | `Unverified`, `IMPORT_CAUSALITY_UNPROVEN` (MIDI Remote cannot read parts or events) |
-| `parts_observed` | parts/events observed on the new targets | requires owned-fixture export evidence |
-| `content_roundtrip_verified` | the new tracks exported from Cubase compare equal to the source (`compare_file`) | `compare_file` returns `content_equal=true` |
-
-`compare_file` (top-level `document_id`, `path`) compares note, CC, program, pitch-bend and pressure events with timing scaled to 480 PPQ; track names, text/meta events and end-of-track are excluded. It returns both file hashes and examples of missing or unexpected events.
+`compare_file` (top-level `document_id`, `path`) is an advisory local comparison of the current document with a
+caller-supplied file. It returns `comparison_scope=local_file_only`, `host_verified=false`, `causal_evidence=false`,
+`events_equal`, `track_count_equal`, per-track counts/examples, and `unverified_dimensions` (host provenance,
+track-identity binding, same-tick message order, SysEx framing, time-signature clocks). Track indexes and empty tracks
+are preserved; timing is compared as exact rational quarter notes (not rounded to 480 PPQ); release velocity, tempo
+microseconds, key signatures, text/marker/meta and SysEx payloads are included. It has no `level` or `content_equal`
+verification claim.
 
 Re-sending the same `operation_id` after completion returns the recorded result; an import whose outcome is unknown is never re-imported automatically.

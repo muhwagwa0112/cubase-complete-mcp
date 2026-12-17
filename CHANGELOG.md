@@ -10,7 +10,7 @@ new live Cubase acceptance run is still required before treating them as live-va
 - Batch accounting now follows committed effects instead of host dispatch attempts. Document/file-only batches report
   `applied` and a real `applied_count`; `host_dispatched_count` and `local_effect_count` are separate. Local effects
   are journaled in flight before they start, partial effects survive later failure or timeout, confirmed local-only
-  batches consume their approval, and same-session `operation_id` replay applies to standalone MIDI document/file
+  batches consume their approval, and `operation_id` replay applies to standalone MIDI document/file
   writes too. Validation that fails before the first durable local write returns a known error without consuming the
   approval or recording a false unknown; only failures after that point are uncertain. Journal child progress now
   records in-flight children as unknown after a crash instead of leaving them replayable.
@@ -25,6 +25,24 @@ new live Cubase acceptance run is still required before treating them as live-va
 - `replace_range` requires explicit `start_tick`, `end_tick` and `events` (validated before confirmation); there is no
   implicit whole-target rewrite. Tempo values that cannot be represented in the 24-bit SMF microseconds field are
   rejected instead of truncated. Same-tick rendering is deterministic and orders bank/program changes before notes.
+- Operation idempotency is durable across reconnects: the journal is keyed by `operation_id` with a request
+  fingerprint, completed same-request replay and unknown blocking work from a new connection, and another session's
+  in-progress entry is refused. Approval consumption atomically rechecks expiry/session/operation/arguments at the
+  effect boundary.
+- UI automation binds only dialogs that newly appear after dispatch (visible-window baseline), rejects moved/resized,
+  restarted or refocused snapshots and removes the unchecked coordinate/keyboard fallback. Project-activation OCR
+  requires anchored affirmative phrases across agreeing passes; ambiguous prompts stay open. WAV validation now
+  requires consistent RIFF size, byte rate, block alignment and frame-aligned data.
+- `compare_file` is advisory local file comparison, not a verification level: no `content_equal` or
+  `content_roundtrip_verified` claim. It compares actual track indexes (including empty tracks), exact rational
+  timing, release velocity and modeled tempo/key/text/meta/SysEx payloads, returning `host_verified=false`,
+  `causal_evidence=false` and `unverified_dimensions`. Humanize uses per-event deterministic deltas within the owner
+  boundary; imported event IDs are unique across tracks.
+- Codex registration rolls back a failed add, `unregister-codex` propagates remove failures, `doctor` validates the
+  selected release's receipt/manifest and installed-root diagnostics, and backups reject unlisted files while
+  preserving nested `manifest.json` entries.
+- Capability search now includes `compare_file`, reports per-section totals/returned/has_more truncation counts and
+  accurate support levels; conditional confirmation requirements for overwrite/stop-import are described.
 
 ## 1.0.0 (2026-10-16)
 

@@ -133,10 +133,10 @@ Every result carries `status` and `execution_state`:
   (`cubase_track list`, `cubase_transport get`, ...) before deciding what to do.
 - `Error` / `Offline` / `Unsupported`: refused or failed; `error.code` says why.
 
-`operation_id` (a UUID) makes a request idempotent within the broker session that owns the journal entry: the same ID
-with the same plan returns the recorded result, and `cubase_diagnostics action=operation_status operation_id=...`
-reads it back later. A reconnect starts a new session and does not inherit confirmations, handles, documents or
-journal entries from the previous connection.
+`operation_id` (a UUID) is a durable per-user idempotency key: after a reconnect the same ID with the same request
+returns the recorded result, and `cubase_diagnostics action=operation_status operation_id=...` reads it back later.
+Confirmations, target handles and managed MIDI documents still belong to the connection that created them; a new
+connection cannot resume an older session's prepared or awaiting-confirmation operation.
 
 ## Tools at a glance
 

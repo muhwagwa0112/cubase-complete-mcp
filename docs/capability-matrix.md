@@ -22,7 +22,7 @@ Support levels: **implemented** (code exists), **mock_validated** (offline tests
 | Plug-in slot assignment | API 1.3 `trySetSlotPlugin` | live_validated (15.0.30) | The UID must be in the catalog; verified only by the slot's child object, whose unique name is `<class UID>-<instance>`; title changes are never proof |
 | Plug-in parameters | DirectAccess | mock_validated | Fresh read |
 | MIDI composition documents, SMF import/export | `cubase_midi` | implemented (existing tests) | Validation and SMF round trip |
-| MIDI import into Cubase | SMF + Key Command + owned file dialog | live_validated (`targets_observed`, part and content) | `targets_observed` at best automatically (reported `Unverified`). The part is observed in "File > Write MIDI File to Project Folder" (no dialog): the imported events sit on the tagged new track; `compare_file` against that SMF gives `content_roundtrip_verified` |
+| MIDI import into Cubase | SMF + Key Command + owned file dialog | live_validated (`targets_observed`) | `targets_observed` at best automatically (reported `Unverified`, `IMPORT_CAUSALITY_UNPROVEN`). `compare_file` is now advisory local file comparison only (`host_verified=false`, `causal_evidence=false`) and does not promote an import to a verified round trip |
 | Driver re-activation | Project switch | live_validated | Cubase re-activates the MIDI Remote driver when the active project changes; the new hello starts a new driver epoch, older handles are refused and nothing is replayed |
 | Batch | Broker | live_validated | Planned children, one approval, dependency-aware stop, journaled prefix, read-only resume plan |
 | Cubase dialogs via `cubase_ui_*` | UI Automation / guarded input | best_effort | Always `Unverified`; re-inspect |
