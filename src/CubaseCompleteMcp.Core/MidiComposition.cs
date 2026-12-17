@@ -394,13 +394,15 @@ public sealed class MidiCompositionService
 
     private JsonObject ReplaceRange(JsonObject arguments, string session)
     {
+        var start = RequireExplicitTick(arguments, "start_tick");
+        var end = RequireExplicitTick(arguments, "end_tick");
+        if (end <= start)
+            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires end_tick to be greater than start_tick.");
+        if (!arguments.TryGetPropertyValue("events", out var eventsNode) || eventsNode is not JsonArray source)
+            throw new PlanException(ErrorCodes.InvalidArgument, "replace_range requires an explicit events array.");
         var document = LoadForUpdate(arguments, session);
         var (track, target) = ResolveTarget(document, arguments);
-        var start = GetTick(arguments, "start_tick", 0);
-        var end = GetTick(arguments, "end_tick", MaximumTick);
-        if (end <= start) throw new ArgumentException("end_tick must be greater than start_tick.");
         var removed = target.RemoveAll(item => item.Tick >= start && item.Tick < end);
-        var source = arguments["events"] as JsonArray ?? [];
         foreach (var item in source)
             target.Add(NormalizeEvent(item?.DeepClone().AsObject() ?? throw new ArgumentException("Every replacement event must be an object."), track.Channel));
         ValidateDocument(document);
@@ -631,7 +633,7 @@ public sealed class MidiCompositionService
             case "pitch_bend": RequiredRange(item.Bend, -8192, 8191, "bend"); break;
             case "channel_pressure": RequiredRange(item.Pressure, 0, 127, "pressure"); break;
             case "poly_pressure": RequiredRange(item.Note, 0, 127, "note"); RequiredRange(item.Pressure, 0, 127, "pressure"); break;
-            case "tempo": if (item.Bpm is null || !double.IsFinite(item.Bpm.Value) || item.Bpm is < 1 or > 1000) throw new InvalidDataException("bpm must be between 1 and 1000."); break;
+            case "tempo": _ = TempoMicrosecondsPerQuarter(item.Bpm); break;
             case "time_signature": RequiredRange(item.Numerator, 1, 255, "numerator"); if (item.Denominator is null || item.Denominator < 1 || item.Denominator > 128 || (item.Denominator.Value & (item.Denominator.Value - 1)) != 0) throw new InvalidDataException("denominator must be a power of two from 1 to 128."); break;
             case "key_signature": RequiredRange(item.KeySharpsFlats, -7, 7, "key_sharps_flats"); item.Minor ??= false; break;
             case "marker" or "lyric" or "text": if (item.Text is null || item.Text.Length > 4096) throw new InvalidDataException("Text MIDI events require text of at most 4096 characters."); break;
@@ -644,6 +646,22 @@ public sealed class MidiCompositionService
                 break;
             default: throw new InvalidDataException($"Unsupported MIDI event type '{item.Type}'.");
         }
+    }
+
+    /// <summary>
+    /// Converts BPM to the SMF Set Tempo payload and rejects values that cannot be represented by its 24-bit
+    /// microseconds-per-quarter field. The same conversion is used for validation and rendering so a validated
+    /// document cannot be silently truncated when it is written.
+    /// </summary>
+    internal static int TempoMicrosecondsPerQuarter(double? bpm)
+    {
+        if (bpm is null || !double.IsFinite(bpm.Value) || bpm is < 1 or > 1000)
+            throw new InvalidDataException("bpm must be between 1 and 1000.");
+        var microseconds = (int)Math.Round(60_000_000d / bpm.Value);
+        if (microseconds is < 1 or > 0xFFFFFF)
+            throw new InvalidDataException(
+                "bpm cannot be represented as a 24-bit SMF tempo; microseconds per quarter must be between 1 and 16777215.");
+        return microseconds;
     }
 
     internal static byte[] ParseHex(string value)
@@ -707,6 +725,24 @@ public sealed class MidiCompositionService
     {
         var value = ReadLong(arguments[name]) ?? fallback;
         if (value is < 0 or > MaximumTick) throw new ArgumentOutOfRangeException(nameof(arguments), $"{name} must be between 0 and {MaximumTick}.");
+        return value;
+    }
+    private static long RequireExplicitTick(JsonObject arguments, string name)
+    {
+        if (!arguments.TryGetPropertyValue(name, out var node) || node is null)
+            throw new PlanException(ErrorCodes.InvalidArgument, $"replace_range requires an explicit integer {name}.");
+        long value;
+        try
+        {
+            value = ReadLong(node)
+                ?? throw new PlanException(ErrorCodes.InvalidArgument, $"replace_range requires {name} to be an integer.");
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or FormatException)
+        {
+            throw new PlanException(ErrorCodes.InvalidArgument, $"replace_range requires {name} to be an integer.");
+        }
+        if (value is < 0 or > MaximumTick)
+            throw new PlanException(ErrorCodes.InvalidArgument, $"replace_range {name} must be between 0 and {MaximumTick}.");
         return value;
     }
     private static long? ReadLong(JsonNode? node)

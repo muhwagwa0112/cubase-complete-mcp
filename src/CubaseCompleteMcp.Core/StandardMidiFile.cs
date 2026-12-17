@@ -6,6 +6,14 @@ namespace CubaseCompleteMcp.Core;
 public static class StandardMidiFile
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private const int TieMeta = 0;
+    private const int TieNoteOff = 10;
+    private const int TieBankMsb = 15;
+    private const int TieBankLsb = 16;
+    private const int TieProgramChange = 17;
+    private const int TieChannelState = 18;
+    private const int TieNoteOn = 20;
+    private const int TiePolyPressure = 25;
 
     public static byte[] Write(MidiCompositionDocument document)
     {
@@ -58,19 +66,16 @@ public static class StandardMidiFile
     private static void WriteTrack(Stream output, MidiCompositionTrack track)
     {
         var events = new List<WireEvent>();
-        events.Add(new WireEvent(0, 0, Meta(0x03, Utf8.GetBytes(track.Name))));
-        foreach (var item in track.Events) AddWireEvents(events, item, item.Tick, track.Channel);
+        long stableSequence = 0;
+        events.Add(new WireEvent(0, TieMeta, stableSequence++, Meta(0x03, Utf8.GetBytes(track.Name))));
+        foreach (var item in track.Events) AddWireEvents(events, item, item.Tick, track.Channel, ref stableSequence);
         foreach (var part in track.Parts)
             foreach (var item in part.Events)
-                AddWireEvents(events, item, checked(part.StartTick + item.Tick), track.Channel);
-        events.Sort(static (left, right) =>
-        {
-            var tick = left.Tick.CompareTo(right.Tick);
-            return tick != 0 ? tick : left.Order.CompareTo(right.Order);
-        });
+                AddWireEvents(events, item, checked(part.StartTick + item.Tick), track.Channel, ref stableSequence);
+        var ordered = events.OrderBy(item => item.Tick).ThenBy(item => item.TieOrder).ThenBy(item => item.StableSequence);
         using var body = new MemoryStream();
         long previous = 0;
-        foreach (var item in events)
+        foreach (var item in ordered)
         {
             WriteVariable(body, checked((uint)(item.Tick - previous)));
             body.Write(item.Data);
@@ -84,7 +89,8 @@ public static class StandardMidiFile
         body.CopyTo(output);
     }
 
-    private static void AddWireEvents(List<WireEvent> target, MidiCompositionEvent item, long tick, int trackChannel)
+    private static void AddWireEvents(List<WireEvent> target, MidiCompositionEvent item, long tick, int trackChannel,
+        ref long stableSequence)
     {
         if (tick is < 0 or > MidiCompositionService.MaximumTick) throw new InvalidDataException("Rendered event tick is outside the supported range.");
         var channel = item.Channel ?? trackChannel;
@@ -92,38 +98,41 @@ public static class StandardMidiFile
         switch (item.Type)
         {
             case "note":
-                target.Add(new WireEvent(tick, 20, [(byte)(0x90 | statusChannel), checked((byte)item.Note!.Value), checked((byte)item.Velocity!.Value)]));
-                target.Add(new WireEvent(checked(tick + item.DurationTicks), 10,
+                target.Add(new WireEvent(tick, TieNoteOn, stableSequence++, [(byte)(0x90 | statusChannel), checked((byte)item.Note!.Value), checked((byte)item.Velocity!.Value)]));
+                target.Add(new WireEvent(checked(tick + item.DurationTicks), TieNoteOff, stableSequence++,
                     [(byte)(0x80 | statusChannel), checked((byte)item.Note.Value), checked((byte)(item.ReleaseVelocity ?? 64))]));
                 break;
-            case "cc": target.Add(new WireEvent(tick, 30, [(byte)(0xb0 | statusChannel), checked((byte)item.Controller!.Value), checked((byte)item.Value!.Value)])); break;
-            case "program_change": target.Add(new WireEvent(tick, 30, [(byte)(0xc0 | statusChannel), checked((byte)item.Program!.Value)])); break;
+            case "cc":
+                var tieOrder = item.Controller switch { 0 => TieBankMsb, 32 => TieBankLsb, _ => TieChannelState };
+                target.Add(new WireEvent(tick, tieOrder, stableSequence++, [(byte)(0xb0 | statusChannel), checked((byte)item.Controller!.Value), checked((byte)item.Value!.Value)]));
+                break;
+            case "program_change": target.Add(new WireEvent(tick, TieProgramChange, stableSequence++, [(byte)(0xc0 | statusChannel), checked((byte)item.Program!.Value)])); break;
             case "pitch_bend":
                 var bend = item.Bend!.Value + 8192;
-                target.Add(new WireEvent(tick, 30, [(byte)(0xe0 | statusChannel), (byte)(bend & 0x7f), (byte)((bend >> 7) & 0x7f)]));
+                target.Add(new WireEvent(tick, TieChannelState, stableSequence++, [(byte)(0xe0 | statusChannel), (byte)(bend & 0x7f), (byte)((bend >> 7) & 0x7f)]));
                 break;
-            case "channel_pressure": target.Add(new WireEvent(tick, 30, [(byte)(0xd0 | statusChannel), checked((byte)item.Pressure!.Value)])); break;
-            case "poly_pressure": target.Add(new WireEvent(tick, 30, [(byte)(0xa0 | statusChannel), checked((byte)item.Note!.Value), checked((byte)item.Pressure!.Value)])); break;
+            case "channel_pressure": target.Add(new WireEvent(tick, TieChannelState, stableSequence++, [(byte)(0xd0 | statusChannel), checked((byte)item.Pressure!.Value)])); break;
+            case "poly_pressure": target.Add(new WireEvent(tick, TiePolyPressure, stableSequence++, [(byte)(0xa0 | statusChannel), checked((byte)item.Note!.Value), checked((byte)item.Pressure!.Value)])); break;
             case "tempo":
-                var microseconds = checked((int)Math.Round(60_000_000d / item.Bpm!.Value));
-                target.Add(new WireEvent(tick, 0, [0xff, 0x51, 0x03, (byte)(microseconds >> 16), (byte)(microseconds >> 8), (byte)microseconds]));
+                var microseconds = MidiCompositionService.TempoMicrosecondsPerQuarter(item.Bpm);
+                target.Add(new WireEvent(tick, TieMeta, stableSequence++, [0xff, 0x51, 0x03, (byte)(microseconds >> 16), (byte)(microseconds >> 8), (byte)microseconds]));
                 break;
             case "time_signature":
                 var exponent = 0;
                 for (var value = item.Denominator!.Value; value > 1; value >>= 1) exponent++;
-                target.Add(new WireEvent(tick, 0, [0xff, 0x58, 0x04, checked((byte)item.Numerator!.Value), checked((byte)exponent), 24, 8]));
+                target.Add(new WireEvent(tick, TieMeta, stableSequence++, [0xff, 0x58, 0x04, checked((byte)item.Numerator!.Value), checked((byte)exponent), 24, 8]));
                 break;
             case "key_signature":
-                target.Add(new WireEvent(tick, 0, [0xff, 0x59, 0x02, unchecked((byte)(sbyte)item.KeySharpsFlats!.Value), item.Minor == true ? (byte)1 : (byte)0]));
+                target.Add(new WireEvent(tick, TieMeta, stableSequence++, [0xff, 0x59, 0x02, unchecked((byte)(sbyte)item.KeySharpsFlats!.Value), item.Minor == true ? (byte)1 : (byte)0]));
                 break;
-            case "marker": target.Add(new WireEvent(tick, 0, Meta(0x06, Utf8.GetBytes(item.Text!)))); break;
-            case "lyric": target.Add(new WireEvent(tick, 0, Meta(0x05, Utf8.GetBytes(item.Text!)))); break;
-            case "text": target.Add(new WireEvent(tick, 0, Meta(0x01, Utf8.GetBytes(item.Text!)))); break;
+            case "marker": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(0x06, Utf8.GetBytes(item.Text!)))); break;
+            case "lyric": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(0x05, Utf8.GetBytes(item.Text!)))); break;
+            case "text": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(0x01, Utf8.GetBytes(item.Text!)))); break;
             case "sysex":
                 var sysex = MidiCompositionService.ParseHex(item.DataHex!);
-                target.Add(new WireEvent(tick, 0, WithVariablePrefix(0xf0, sysex)));
+                target.Add(new WireEvent(tick, TieMeta, stableSequence++, WithVariablePrefix(0xf0, sysex)));
                 break;
-            case "meta": target.Add(new WireEvent(tick, 0, Meta(checked((byte)item.MetaType!.Value), MidiCompositionService.ParseHex(item.DataHex!)))); break;
+            case "meta": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(checked((byte)item.MetaType!.Value), MidiCompositionService.ParseHex(item.DataHex!)))); break;
             default: throw new InvalidDataException($"Unsupported MIDI event type '{item.Type}'.");
         }
     }
@@ -320,6 +329,6 @@ public static class StandardMidiFile
         Span<byte> buffer = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(buffer, value); stream.Write(buffer);
     }
     private static string NewImportId(string prefix, int index) => $"{prefix}_import_{index:x4}";
-    private sealed record WireEvent(long Tick, int Order, byte[] Data);
+    private sealed record WireEvent(long Tick, int TieOrder, long StableSequence, byte[] Data);
     private sealed record PendingNote(long Tick, int Velocity, int Sequence);
 }

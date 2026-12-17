@@ -131,6 +131,122 @@ public sealed class MidiCompositionTests : IDisposable
     }
 
     [Fact]
+    public void ReplaceRange_RequiresExplicitIntegerBoundsAndEvents_WithoutChangingDocument()
+    {
+        const string session = "replace-required";
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Explicit Range" }, session);
+        var documentId = created["summary"]!["id"]!.GetValue<string>();
+        var trackId = _service.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead", ["channel"] = 0
+        }, session)["target_id"]!.GetValue<string>();
+        _service.Execute("add_notes", WithTarget(documentId, trackId, null, new JsonArray
+        {
+            NoteJson(0), NoteJson(100), NoteJson(200)
+        }), session);
+        var before = GetJson(documentId, session);
+
+        void Reject(Action<JsonObject> invalidate, string expectedField)
+        {
+            var arguments = ReplaceArgs();
+            invalidate(arguments);
+            var error = Assert.Throws<PlanException>(() => _service.Execute("replace_range", arguments, session));
+            Assert.Equal(ErrorCodes.InvalidArgument, error.Code);
+            Assert.Contains(expectedField, error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(before, GetJson(documentId, session));
+        }
+
+        JsonObject ReplaceArgs() => new()
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["start_tick"] = 0, ["end_tick"] = 200,
+            ["events"] = new JsonArray()
+        };
+
+        Reject(arguments => arguments.Remove("start_tick"), "start_tick");
+        Reject(arguments => arguments.Remove("end_tick"), "end_tick");
+        Reject(arguments => arguments.Remove("events"), "events");
+        Reject(arguments => arguments["start_tick"] = 1.5, "start_tick");
+        Reject(arguments => arguments["end_tick"] = "200", "end_tick");
+        Reject(arguments =>
+        {
+            arguments["start_tick"] = 200;
+            arguments["end_tick"] = 100;
+        }, "end_tick");
+        Reject(arguments =>
+        {
+            arguments["start_tick"] = 200;
+            arguments["end_tick"] = 200;
+        }, "end_tick");
+    }
+
+    [Fact]
+    public void ReplaceRange_ReplacesOnlyEventsStartingInsideExplicitHalfOpenRange()
+    {
+        const string session = "replace-boundaries";
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Range Boundaries" }, session);
+        var documentId = created["summary"]!["id"]!.GetValue<string>();
+        var trackId = _service.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead", ["channel"] = 0
+        }, session)["target_id"]!.GetValue<string>();
+        _service.Execute("add_notes", WithTarget(documentId, trackId, null, new JsonArray
+        {
+            NoteJson(0, durationTicks: 300), NoteJson(100), NoteJson(199), NoteJson(200), NoteJson(300)
+        }), session);
+
+        var replaced = _service.Execute("replace_range", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["start_tick"] = 100, ["end_tick"] = 200,
+            ["events"] = new JsonArray { NoteJson(150, durationTicks: 20, note: 72) }
+        }, session);
+        Assert.Equal(2, replaced["removed"]!.GetValue<int>());
+        Assert.Equal(1, replaced["affected_events"]!.GetValue<int>());
+
+        var notes = _service.Execute("get", new JsonObject { ["document_id"] = documentId }, session)["document"]!
+            ["tracks"]![1]!["events"]!.AsArray().Select(node => node!.AsObject())
+            .OrderBy(node => node["tick"]!.GetValue<long>()).ToArray();
+        Assert.Equal(new long[] { 0, 150, 200, 300 }, notes.Select(node => node["tick"]!.GetValue<long>()).ToArray());
+        var crossing = notes.Single(node => node["tick"]!.GetValue<long>() == 0);
+        Assert.Equal(300, crossing["duration_ticks"]!.GetValue<long>());
+        Assert.Equal(60, crossing["note"]!.GetValue<int>());
+        Assert.Equal(72, notes.Single(node => node["tick"]!.GetValue<long>() == 150)["note"]!.GetValue<int>());
+
+        var entire = _service.Execute("replace_range", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["start_tick"] = 0,
+            ["end_tick"] = MidiCompositionService.MaximumTick, ["events"] = new JsonArray()
+        }, session);
+        Assert.Equal(4, entire["removed"]!.GetValue<int>());
+        Assert.Empty(_service.Execute("get", new JsonObject { ["document_id"] = documentId }, session)["document"]!
+            ["tracks"]![1]!["events"]!.AsArray());
+    }
+
+    [Fact]
+    public void TempoValidation_RejectsUnrepresentable24BitValuesWithoutChangingDocument()
+    {
+        const string session = "tempo-representable";
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Tempo Range" }, session);
+        var documentId = created["summary"]!["id"]!.GetValue<string>();
+        var trackId = created["document"]!["tracks"]![0]!["id"]!.GetValue<string>();
+        var before = GetJson(documentId, session);
+
+        foreach (var bpm in new[] { 1d, 3.57d })
+        {
+            var error = Assert.Throws<InvalidDataException>(() => AddEvent(documentId, trackId, "add_tempo",
+                new JsonObject { ["tick"] = 480, ["bpm"] = bpm }, session));
+            Assert.Contains("24-bit", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(before, GetJson(documentId, session));
+        }
+
+        var accepted = AddEvent(documentId, trackId, "add_tempo", new JsonObject { ["tick"] = 480, ["bpm"] = 3.6 }, session);
+        Assert.Equal(1, accepted["affected_events"]!.GetValue<int>());
+        var rendered = _service.Execute("render_file", new JsonObject { ["document_id"] = documentId }, session);
+        var decoded = StandardMidiFile.Read(File.ReadAllBytes(rendered["path"]!.GetValue<string>()));
+        var tempo = decoded.Tracks.SelectMany(track => track.Events).Single(item => item.Type == "tempo" && item.Tick == 480);
+        Assert.Equal(60_000_000d / 16_666_667d, tempo.Bpm!.Value, precision: 12);
+    }
+
+    [Fact]
     public void Documents_AreSessionIsolated_AndOverwriteRequiresExplicitFlag()
     {
         var created = _service.Execute("create", new JsonObject { ["name"] = "Private" }, "session-a");
@@ -180,11 +296,19 @@ public sealed class MidiCompositionTests : IDisposable
         Assert.Contains(actions, item => item.Action == "replace_range" && item.Risk == RiskLevel.Confirm);
     }
 
-    private void AddEvent(string documentId, string trackId, string action, JsonObject item, string session) =>
+    private JsonObject AddEvent(string documentId, string trackId, string action, JsonObject item, string session) =>
         _service.Execute(action, new JsonObject
         {
             ["document_id"] = documentId, ["track_id"] = trackId, ["events"] = new JsonArray(item)
         }, session);
+
+    private string GetJson(string documentId, string session) =>
+        _service.Execute("get", new JsonObject { ["document_id"] = documentId }, session).ToJsonString();
+
+    private static JsonObject NoteJson(long tick, long durationTicks = 10, int note = 60, int velocity = 90) => new()
+    {
+        ["type"] = "note", ["tick"] = tick, ["duration_ticks"] = durationTicks, ["note"] = note, ["velocity"] = velocity
+    };
 
     private static JsonObject WithTarget(string documentId, string trackId, string? partId, JsonArray events)
     {
