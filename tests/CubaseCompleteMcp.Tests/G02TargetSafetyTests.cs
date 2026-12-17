@@ -230,8 +230,8 @@ public sealed class G02TargetSafetyTests
         var mismatch = store.Validate(proposal.ConfirmationId, "s", "track.delete", new JsonObject { ["action"] = "delete", ["target_handle"] = "x" });
         Assert.Equal(ErrorCodes.ConfirmationMismatch, mismatch.ErrorCode);
         Assert.True(store.Validate(proposal.ConfirmationId, "s", "track.delete", args).Ok);
-        Assert.True(store.TryConsume(proposal.ConfirmationId));
-        Assert.False(store.TryConsume(proposal.ConfirmationId));
+        Assert.True(store.TryConsume(proposal.ConfirmationId, "s", "track.delete", args));
+        Assert.False(store.TryConsume(proposal.ConfirmationId, "s", "track.delete", args));
         var expiring = store.Prepare("s", "track.delete", args, "delete");
         now += TimeSpan.FromMinutes(6);
         Assert.False(store.Validate(expiring.ConfirmationId, "s", "track.delete", args).Ok);

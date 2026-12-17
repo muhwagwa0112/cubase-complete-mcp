@@ -30,9 +30,10 @@ public sealed record JournalEntry(
     string? ExecutionState = null,
     JsonNode? Children = null,
     string? CandidateSource = null,
-    string? RecoveryNote = null);
+    string? RecoveryNote = null,
+    string? RequestHash = null);
 
-public enum JournalBeginKind { New, Resume, ReplayCompleted, OutcomeUnknown, Conflict }
+public enum JournalBeginKind { New, Resume, ReplayCompleted, OutcomeUnknown, Conflict, InProgress }
 
 public sealed record JournalBeginResult(JournalBeginKind Kind, JournalEntry Entry);
 
@@ -56,6 +57,7 @@ public sealed class ExecutionJournal
         _root = Path.GetFullPath(root);
         _candidateSource = candidateSource;
         Directory.CreateDirectory(_root);
+        MigrateLegacyEntries();
         RecoverInterruptedDispatches();
     }
 
@@ -66,33 +68,83 @@ public sealed class ExecutionJournal
 
     /// <summary>Registers an operation or classifies a repeat of it. Never overwrites a completed or unknown entry.</summary>
     public JournalBeginResult Begin(string clientSessionId, string operationId, string planHash, string operation,
-        JsonNode? resolvedTargets, bool awaitingConfirmation)
+        JsonNode? resolvedTargets, bool awaitingConfirmation, string? requestHash = null)
     {
         ValidateOperationId(operationId);
+        operationId = operationId.ToLowerInvariant();
         lock (_gate)
         {
             var owner = OwnerHash(clientSessionId);
-            var existing = ReadEntry(owner, operationId);
+            var existing = ReadEntry(operationId);
             if (existing is not null)
             {
+                var requestComparable = existing.RequestHash is not null && requestHash is not null;
+                var requestMatches = requestComparable
+                    && string.Equals(existing.RequestHash, requestHash, StringComparison.Ordinal);
+                if (requestComparable && !requestMatches)
+                    return new JournalBeginResult(JournalBeginKind.Conflict, existing);
+                if (existing.State is JournalState.Dispatching or JournalState.Unknown)
+                    return new JournalBeginResult(JournalBeginKind.OutcomeUnknown, existing);
+                if (existing.State == JournalState.Completed)
+                {
+                    if (requestComparable || existing.PlanHash.Equals(planHash, StringComparison.Ordinal))
+                        return new JournalBeginResult(JournalBeginKind.ReplayCompleted, existing);
+                    return new JournalBeginResult(JournalBeginKind.Conflict, existing);
+                }
+                if (!existing.OwnerHash.Equals(owner, StringComparison.Ordinal))
+                {
+                    if (!requestComparable && !existing.PlanHash.Equals(planHash, StringComparison.Ordinal))
+                        return new JournalBeginResult(JournalBeginKind.Conflict, existing);
+                    return new JournalBeginResult(JournalBeginKind.InProgress, existing);
+                }
                 if (!existing.PlanHash.Equals(planHash, StringComparison.Ordinal))
                     return new JournalBeginResult(JournalBeginKind.Conflict, existing);
-                return existing.State switch
+                return new JournalBeginResult(JournalBeginKind.Resume, Write(existing with
                 {
-                    JournalState.Completed => new JournalBeginResult(JournalBeginKind.ReplayCompleted, existing),
-                    JournalState.Dispatching or JournalState.Unknown => new JournalBeginResult(JournalBeginKind.OutcomeUnknown, existing),
-                    _ => new JournalBeginResult(JournalBeginKind.Resume, Write(existing with
-                    {
-                        State = awaitingConfirmation ? JournalState.AwaitingConfirmation : JournalState.Prepared,
-                        ResolvedTargets = Redact(resolvedTargets), UpdatedAt = DateTimeOffset.UtcNow
-                    }))
-                };
+                    State = awaitingConfirmation ? JournalState.AwaitingConfirmation : JournalState.Prepared,
+                    ResolvedTargets = Redact(resolvedTargets), UpdatedAt = DateTimeOffset.UtcNow
+                }));
             }
             var now = DateTimeOffset.UtcNow;
             var entry = new JournalEntry(SchemaVersion, operationId, owner, planHash, operation,
                 awaitingConfirmation ? JournalState.AwaitingConfirmation : JournalState.Prepared, now, now,
-                Redact(resolvedTargets), CandidateSource: _candidateSource);
+                Redact(resolvedTargets), CandidateSource: _candidateSource, RequestHash: requestHash);
             return new JournalBeginResult(JournalBeginKind.New, Write(entry));
+        }
+    }
+
+    /// <summary>
+    /// Looks up an operation independently of its connection session and classifies terminal outcomes before the
+    /// caller performs any session-bound planning (for example resolving a target handle). Null means the caller
+    /// must continue through the normal plan/Begin path; it does not mean the operation is unknown.
+    /// </summary>
+    public JournalBeginResult? Peek(string clientSessionId, string operationId, string requestHash)
+    {
+        ValidateOperationId(operationId);
+        operationId = operationId.ToLowerInvariant();
+        lock (_gate)
+        {
+            var existing = ReadEntry(operationId);
+            if (existing is null) return null;
+            if (existing.RequestHash is not null)
+            {
+                if (!existing.RequestHash.Equals(requestHash, StringComparison.Ordinal))
+                    return new JournalBeginResult(JournalBeginKind.Conflict, existing);
+                return existing.State switch
+                {
+                    JournalState.Dispatching or JournalState.Unknown =>
+                        new JournalBeginResult(JournalBeginKind.OutcomeUnknown, existing),
+                    JournalState.Completed => new JournalBeginResult(JournalBeginKind.ReplayCompleted, existing),
+                    _ when !existing.OwnerHash.Equals(OwnerHash(clientSessionId), StringComparison.Ordinal) =>
+                        new JournalBeginResult(JournalBeginKind.InProgress, existing),
+                    _ => null
+                };
+            }
+            // Legacy entries have no durable request fingerprint. Unknown is still safe to report immediately;
+            // Completed/active entries continue through live planning and their stored full plan hash.
+            return existing.State is JournalState.Dispatching or JournalState.Unknown
+                ? new JournalBeginResult(JournalBeginKind.OutcomeUnknown, existing)
+                : null;
         }
     }
 
@@ -134,7 +186,18 @@ public sealed class ExecutionJournal
         ValidateOperationId(operationId);
         lock (_gate)
         {
-            return ReadEntry(OwnerHash(clientSessionId), operationId);
+            // The owner is audit metadata. Terminal outcomes and unknown dispatches must be discoverable after
+            // a reconnect, when the pipe-derived client session necessarily has a new id.
+            return ReadEntry(operationId.ToLowerInvariant());
+        }
+    }
+
+    public JournalEntry? Get(string operationId)
+    {
+        ValidateOperationId(operationId);
+        lock (_gate)
+        {
+            return ReadEntry(operationId.ToLowerInvariant());
         }
     }
 
@@ -143,9 +206,10 @@ public sealed class ExecutionJournal
     {
         lock (_gate)
         {
-            var current = ReadEntry(entry.OwnerHash, entry.OperationId);
-            if (current?.State is JournalState.Prepared or JournalState.AwaitingConfirmation)
-                File.Delete(EntryPath(entry.OwnerHash, entry.OperationId));
+            var current = ReadEntry(entry.OperationId);
+            if (current is not null && current.OwnerHash == entry.OwnerHash
+                && current.State is JournalState.Prepared or JournalState.AwaitingConfirmation)
+                File.Delete(EntryPath(entry.OperationId));
         }
     }
 
@@ -244,17 +308,54 @@ public sealed class ExecutionJournal
         return result;
     }
 
-    private JournalEntry? ReadEntry(string owner, string operationId)
+    private void MigrateLegacyEntries()
     {
-        var path = EntryPath(owner, operationId);
+        foreach (var file in Directory.EnumerateFiles(_root, "*.json"))
+        {
+            try
+            {
+                var entry = JsonSerializer.Deserialize<JournalEntry>(File.ReadAllText(file), PipeProtocol.JsonOptions);
+                if (entry?.OperationId is null || !Guid.TryParse(entry.OperationId, out _)) continue;
+                var canonical = EntryPath(entry.OperationId);
+                if (string.Equals(Path.GetFullPath(file), canonical, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!File.Exists(canonical))
+                {
+                    File.Move(file, canonical);
+                    continue;
+                }
+                var current = JsonSerializer.Deserialize<JournalEntry>(File.ReadAllText(canonical), PipeProtocol.JsonOptions);
+                if (current is null || LegacyEntryHasPriority(entry, current)) Write(entry);
+                File.Delete(file);
+            }
+            catch (Exception error) when (error is IOException or JsonException or InvalidOperationException or FormatException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static bool LegacyEntryHasPriority(JournalEntry candidate, JournalEntry current)
+    {
+        static int Rank(JournalEntry entry) => entry.State switch
+        {
+            JournalState.Dispatching or JournalState.Unknown => 2,
+            JournalState.Completed => 1,
+            _ => 0
+        };
+        var candidateRank = Rank(candidate);
+        var currentRank = Rank(current);
+        return candidateRank > currentRank
+            || candidateRank == currentRank && candidate.UpdatedAt > current.UpdatedAt;
+    }
+
+    private JournalEntry? ReadEntry(string operationId)
+    {
+        var path = EntryPath(operationId);
         if (!File.Exists(path)) return null;
         var entry = JsonSerializer.Deserialize<JournalEntry>(File.ReadAllText(path), PipeProtocol.JsonOptions);
-        return entry is not null && entry.OwnerHash == owner && entry.OperationId == operationId ? entry : null;
+        return entry is not null && string.Equals(entry.OperationId, operationId, StringComparison.OrdinalIgnoreCase) ? entry : null;
     }
 
     private JournalEntry Write(JournalEntry entry)
     {
-        var path = EntryPath(entry.OwnerHash, entry.OperationId);
+        var path = EntryPath(entry.OperationId);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var bytes = JsonSerializer.SerializeToUtf8Bytes(entry, PipeProtocol.JsonOptions);
         using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -266,7 +367,7 @@ public sealed class ExecutionJournal
         return entry;
     }
 
-    private string EntryPath(string owner, string operationId) =>
-        Path.Combine(_root, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owner + "\n" + operationId)))
+    private string EntryPath(string operationId) =>
+        Path.Combine(_root, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("operation\n" + operationId.ToLowerInvariant())))
             .ToLowerInvariant()[..40] + ".json");
 }

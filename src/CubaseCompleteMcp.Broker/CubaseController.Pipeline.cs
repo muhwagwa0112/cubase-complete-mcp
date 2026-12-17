@@ -109,6 +109,33 @@ public sealed partial class CubaseController
         return supplied.ToLowerInvariant();
     }
 
+    private static string RequestHash(string operation, JsonObject? arguments) =>
+        CanonicalJson.Hash("request", new JsonObject
+        {
+            ["operation"] = operation,
+            ["arguments"] = arguments?.DeepClone() ?? new JsonObject()
+        });
+
+    private static string RequestHash(NormalizedOperation operation) =>
+        RequestHash(operation.Key, operation.Arguments);
+
+    private static string? SuppliedOperationId(BrokerRequest request)
+    {
+        var supplied = request.OperationId ?? request.Arguments?["operation_id"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(supplied)) return null;
+        ExecutionJournal.ValidateOperationId(supplied);
+        return supplied.ToLowerInvariant();
+    }
+
+    private BrokerResponse? EarlyJournalShortCircuit(BrokerRequest request, string session, string requestHash)
+    {
+        var supplied = SuppliedOperationId(request);
+        if (supplied is null) return null;
+        request = request with { OperationId = supplied };
+        var existing = _journal.Peek(session, supplied, requestHash);
+        return existing is null ? null : JournalShortCircuit(request, existing);
+    }
+
     /// <summary>
     /// Runs one host mutation. <paramref name="batchChild"/> is set when a confirmed batch runs a child: the batch
     /// already holds the lease and the approval, and the child's targets must still equal the planned ones.
@@ -116,6 +143,7 @@ public sealed partial class CubaseController
     private async Task<BrokerResponse> HostMutationAsync(BrokerRequest request, NormalizedOperation operation,
         string session, BatchChildContext? batchChild, CancellationToken cancellationToken)
     {
+        var requestHash = RequestHash(operation);
         ConfirmationProposal? proposal = null;
         string operationId;
         if (batchChild is not null)
@@ -124,6 +152,8 @@ public sealed partial class CubaseController
         }
         else
         {
+            var durableReplay = EarlyJournalShortCircuit(request, session, requestHash);
+            if (durableReplay is not null) return durableReplay;
             // Validate an approval without consuming it first, so the operation_id stored with the plan is used.
             if (!string.IsNullOrWhiteSpace(request.ConfirmationId))
             {
@@ -143,7 +173,7 @@ public sealed partial class CubaseController
             if (proposal is null)
             {
                 var begin = _journal.Begin(session, operationId, outerHash, operation.Key, outerPlan.TargetsJson(),
-                    outerPlan.Risk == RiskLevel.Confirm);
+                    outerPlan.Risk == RiskLevel.Confirm, requestHash);
                 var early = JournalShortCircuit(request, begin);
                 if (early is not null) return early;
                 if (outerPlan.Risk == RiskLevel.Confirm)
@@ -196,7 +226,8 @@ public sealed partial class CubaseController
             JournalEntry? entry = null;
             if (batchChild is null)
             {
-                var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? hash, operation.Key, plan.TargetsJson(), false);
+                var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? hash, operation.Key,
+                    plan.TargetsJson(), false, requestHash);
                 var early = JournalShortCircuit(request, begin);
                 if (early is not null) return early;
                 entry = begin.Entry;
@@ -209,7 +240,8 @@ public sealed partial class CubaseController
                 Journal = entry,
                 OnDispatch = () =>
                 {
-                    if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId)) return false;
+                    if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId, session,
+                        operation.Key, operation.Arguments)) return false;
                     if (batchChild is not null && !batchChild.MarkDispatched()) return false;
                     if (context!.Journal is not null) context.Journal = _journal.MarkDispatching(context.Journal);
                     return true;
@@ -276,6 +308,8 @@ public sealed partial class CubaseController
     {
         JournalBeginKind.Conflict => NotStarted(request, ErrorCodes.IdempotencyConflict,
             "This operation_id was already used with a different plan. Use a new operation_id for a different request."),
+        JournalBeginKind.InProgress => NotStarted(request, ErrorCodes.Busy,
+            "This operation_id belongs to another client session and has not reached a terminal outcome. It was not executed by this session; use the original session or a new operation_id."),
         JournalBeginKind.ReplayCompleted => RecordedResult(request, begin.Entry,
             "Returned the recorded result for this operation_id; nothing was sent again."),
         JournalBeginKind.OutcomeUnknown => BrokerResponse.OutcomeUnknown(request.Id,

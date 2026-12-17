@@ -93,6 +93,9 @@ public sealed partial class CubaseController
         }
         var canonicalArguments = (JsonObject)arguments.DeepClone();
         foreach (var key in CanonicalJson.ControlFields) canonicalArguments.Remove(key);
+        var requestHash = RequestHash("batch.run", canonicalArguments);
+        var durableReplay = EarlyJournalShortCircuit(request, session, requestHash);
+        if (durableReplay is not null) return durableReplay;
 
         ConfirmationProposal? proposal = null;
         if (!string.IsNullOrWhiteSpace(request.ConfirmationId))
@@ -108,7 +111,8 @@ public sealed partial class CubaseController
         var outerHash = CanonicalJson.Hash("batch-plan", outer.Json);
         if (proposal is null)
         {
-            var begin = _journal.Begin(session, operationId, outerHash, "batch.run", outer.Json, outer.Risk == RiskLevel.Confirm);
+            var begin = _journal.Begin(session, operationId, outerHash, "batch.run", outer.Json,
+                outer.Risk == RiskLevel.Confirm, requestHash);
             var early = JournalShortCircuit(request, begin);
             if (early is not null) return early;
             if (outer.Risk == RiskLevel.Confirm)
@@ -139,7 +143,8 @@ public sealed partial class CubaseController
             if (proposal is null && inner.Risk == RiskLevel.Confirm)
                 return NotStarted(request, ErrorCodes.TargetChanged,
                     "Cubase state changed so that this batch now needs confirmation. No operation was run; request it again.");
-            var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? innerHash, "batch.run", inner.Json, false);
+            var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? innerHash, "batch.run",
+                inner.Json, false, requestHash);
             var early = JournalShortCircuit(request, begin);
             if (early is not null) return early;
             var entry = begin.Entry;
@@ -149,7 +154,8 @@ public sealed partial class CubaseController
             {
                 if (!approvalConsumed)
                 {
-                    if (!_confirmations.TryConsume(proposal!.ConfirmationId)) return false;
+                    if (!_confirmations.TryConsume(proposal!.ConfirmationId, session, "batch.run", canonicalArguments))
+                        return false;
                     approvalConsumed = true;
                 }
                 if (!journalDispatching)
@@ -318,7 +324,11 @@ public sealed partial class CubaseController
     {
         var id = args["resume_operation_id"]?.GetValue<string>() ?? throw new PlanException(ErrorCodes.InvalidArgument, "resume_operation_id is required.");
         var entry = _journal.Get(session, id);
-        if (entry is null) return NotStarted(request, "OPERATION_NOT_FOUND", "No batch with this operation_id is recorded for this client session.");
+        if (entry is null) return NotStarted(request, "OPERATION_NOT_FOUND", "No batch with this operation_id is recorded.");
+        if (!entry.OwnerHash.Equals(ExecutionJournal.OwnerHash(session), StringComparison.Ordinal)
+            && entry.State is not (JournalState.Completed or JournalState.Unknown))
+            return NotStarted(request, ErrorCodes.Busy,
+                "This batch operation_id belongs to another client session and has not reached a terminal outcome. Its active work cannot be resumed by this session.");
         var planned = (entry.ResolvedTargets?["children"] as JsonArray ?? []).OfType<JsonObject>().ToArray();
         var done = (entry.Children as JsonArray ?? []).OfType<JsonObject>().ToArray();
         var doneById = new Dictionary<string, JsonObject>(StringComparer.Ordinal);

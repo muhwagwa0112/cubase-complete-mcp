@@ -270,7 +270,11 @@ public sealed class G01SessionReplayTests : IDisposable
         var entry = recovered.Get("s", crashId)!;
         Assert.Equal(JournalState.Unknown, entry.State);
         Assert.Equal(JournalBeginKind.OutcomeUnknown, recovered.Begin("s", crashId, "plan-hash", "mixer.set", null, false).Kind);
-        Assert.Null(recovered.Get("other-session", crashId)); // another owner never sees it
+        var durable = recovered.Get("other-session", crashId);
+        Assert.NotNull(durable); // owner is audit metadata; the operation id is the durable key
+        Assert.Equal(entry.OwnerHash, durable.OwnerHash);
+        Assert.Equal(JournalBeginKind.OutcomeUnknown,
+            recovered.Begin("other-session", crashId, "plan-hash", "mixer.set", null, false).Kind);
     }
 
     [Fact]

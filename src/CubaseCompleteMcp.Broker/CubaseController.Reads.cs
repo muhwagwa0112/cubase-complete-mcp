@@ -92,12 +92,15 @@ public sealed partial class CubaseController
         string session, CancellationToken cancellationToken)
     {
         var planHash = DocumentPlanHash(operation);
+        var requestHash = RequestHash(operation);
         var resolvedPlan = new JsonObject
         {
             ["scope"] = "document",
             ["effect_kind"] = EffectKind(operation),
             ["arguments"] = operation.Arguments.DeepClone()
         };
+        var durableReplay = EarlyJournalShortCircuit(request, session, requestHash);
+        if (durableReplay is not null) return durableReplay;
         ConfirmationProposal? proposal = null;
         if (!string.IsNullOrWhiteSpace(request.ConfirmationId))
         {
@@ -113,7 +116,7 @@ public sealed partial class CubaseController
         if (proposal is null)
         {
             var begin = _journal.Begin(session, operationId, planHash, operation.Key, resolvedPlan,
-                operation.Risk == RiskLevel.Confirm);
+                operation.Risk == RiskLevel.Confirm, requestHash);
             var early = JournalShortCircuit(request, begin);
             if (early is not null) return early;
             if (operation.Risk == RiskLevel.Confirm)
@@ -135,14 +138,15 @@ public sealed partial class CubaseController
         BrokerResponse ExecuteUnderLease()
         {
             var begin = _journal.Begin(session, operationId, proposal?.PlanHash ?? planHash, operation.Key,
-                resolvedPlan, false);
+                resolvedPlan, false, requestHash);
             var early = JournalShortCircuit(request, begin);
             if (early is not null) return early;
             var entry = begin.Entry;
             var effectStarted = false;
             void BeforeEffect()
             {
-                if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId))
+                if (proposal is not null && !_confirmations.TryConsume(proposal.ConfirmationId, session,
+                    operation.Key, operation.Arguments))
                     throw new PlanException(ErrorCodes.ConfirmationUnavailable,
                         "The approval was already used by another request; no local effect was started.");
                 // The approval is consumed and the in-flight journal state is flushed only when the

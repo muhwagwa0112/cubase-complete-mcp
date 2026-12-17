@@ -55,53 +55,90 @@ public sealed class ConfirmationStore(TimeSpan? lifetime = null, Func<DateTimeOf
     private readonly ConcurrentDictionary<string, StoredConfirmation> _items = new(StringComparer.Ordinal);
     private readonly TimeSpan _lifetime = lifetime ?? TimeSpan.FromMinutes(5);
     private readonly Func<DateTimeOffset> _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    private readonly object _gate = new();
 
     public ConfirmationProposal Prepare(string clientSessionId, string operation, JsonObject? arguments, string summary,
         string? operationId = null, string? planHash = null, JsonNode? plan = null)
     {
-        Prune();
-        var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-        var item = new ConfirmationProposal(id, operation, RiskLevel.Confirm, summary,
-            _clock() + _lifetime, SafetyPolicy.HashArguments(operation, arguments), operationId, planHash, plan?.DeepClone());
-        _items[id] = new StoredConfirmation(clientSessionId, item);
-        return item;
+        lock (_gate)
+        {
+            var now = _clock();
+            PruneLocked(now);
+            var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            var item = new ConfirmationProposal(id, operation, RiskLevel.Confirm, summary,
+                now + _lifetime, SafetyPolicy.HashArguments(operation, arguments), operationId, planHash, plan?.DeepClone());
+            _items[id] = new StoredConfirmation(clientSessionId, item);
+            return item;
+        }
     }
 
     /// <summary>Checks an approval against the exact request without consuming it.</summary>
     public ConfirmationCheck Validate(string id, string clientSessionId, string operation, JsonObject? arguments)
     {
-        Prune();
-        if (!_items.TryGetValue(id, out var item))
-            return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable,
-                "The confirmation is unknown, expired or already used. Request a new plan.");
-        if (!item.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal))
-            return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable,
-                "The confirmation belongs to another client session.");
-        if (item.Proposal.ExpiresAt < _clock())
-            return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable, "The confirmation expired.");
-        if (!item.Proposal.Operation.Equals(operation, StringComparison.Ordinal)
-            || !CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(item.Proposal.ArgumentsHash),
-                Encoding.ASCII.GetBytes(SafetyPolicy.HashArguments(operation, arguments))))
-            return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationMismatch,
-                "The request differs from the approved plan. The approval was kept; commit exactly the approved request.",
-                item.Proposal);
-        return ConfirmationCheck.Valid(item.Proposal);
+        lock (_gate)
+        {
+            var now = _clock();
+            PruneLocked(now);
+            if (!_items.TryGetValue(id, out var item))
+                return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable,
+                    "The confirmation is unknown, expired or already used. Request a new plan.");
+            if (!item.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal))
+                return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable,
+                    "The confirmation belongs to another client session.");
+            if (item.Proposal.ExpiresAt <= now)
+                return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationUnavailable, "The confirmation expired.");
+            if (!item.Proposal.Operation.Equals(operation, StringComparison.Ordinal)
+                || !CryptographicOperations.FixedTimeEquals(
+                    Encoding.ASCII.GetBytes(item.Proposal.ArgumentsHash),
+                    Encoding.ASCII.GetBytes(SafetyPolicy.HashArguments(operation, arguments))))
+                return ConfirmationCheck.Invalid(ErrorCodes.ConfirmationMismatch,
+                    "The request differs from the approved plan. The approval was kept; commit exactly the approved request.",
+                    item.Proposal);
+            return ConfirmationCheck.Valid(item.Proposal);
+        }
     }
 
-    /// <summary>Atomically consumes an approval. Only one caller can win.</summary>
-    public bool TryConsume(string id) => _items.TryRemove(id, out _);
+    /// <summary>Legacy identifier-only consumption. Callers that have request context must use the full overload.</summary>
+    public bool TryConsume(string id)
+    {
+        lock (_gate)
+        {
+            PruneLocked(_clock());
+            return _items.TryRemove(id, out _);
+        }
+    }
+
+    /// <summary>
+    /// Atomically revalidates expiry, owning session, operation and arguments and consumes the approval in one
+    /// critical section. A failed validation leaves a non-expired approval available for its valid caller.
+    /// </summary>
+    public bool TryConsume(string id, string clientSessionId, string operation, JsonObject? arguments)
+    {
+        lock (_gate)
+        {
+            var now = _clock();
+            PruneLocked(now);
+            if (!_items.TryGetValue(id, out var item)) return false;
+            if (item.Proposal.ExpiresAt <= now) return false;
+            if (!item.ClientSessionId.Equals(clientSessionId, StringComparison.Ordinal)) return false;
+            if (!item.Proposal.Operation.Equals(operation, StringComparison.Ordinal)) return false;
+            if (!CryptographicOperations.FixedTimeEquals(
+                    Encoding.ASCII.GetBytes(item.Proposal.ArgumentsHash),
+                    Encoding.ASCII.GetBytes(SafetyPolicy.HashArguments(operation, arguments))))
+                return false;
+            return _items.TryRemove(id, out _);
+        }
+    }
 
     /// <summary>Validate-and-consume in one step, for callers that dispatch immediately.</summary>
     public bool Consume(string id, string clientSessionId, string operation, JsonObject? arguments) =>
-        Validate(id, clientSessionId, operation, arguments).Ok && TryConsume(id);
+        TryConsume(id, clientSessionId, operation, arguments);
 
-    private void Prune()
+    private void PruneLocked(DateTimeOffset now)
     {
-        var now = _clock();
         foreach (var pair in _items)
         {
-            if (pair.Value.Proposal.ExpiresAt < now)
+            if (pair.Value.Proposal.ExpiresAt <= now)
             {
                 _items.TryRemove(pair.Key, out _);
             }
