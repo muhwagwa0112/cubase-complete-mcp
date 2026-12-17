@@ -226,8 +226,10 @@ public sealed partial class CubaseController
     {
         var process = _processes.Inspect();
         var driverOnline = process.Running && await _driver.TryHandshakeAsync(TimeSpan.FromMilliseconds(900), cancellationToken).ConfigureAwait(false);
-        var runtime = _driver.LoopMidiSnapshot;
-        var ports = runtime?.ObservedPorts ?? _driver.EnumeratePorts().ToArray();
+        // Status is also read while Cubase is closed. Do not reuse the last handshake's snapshot then: it may be
+        // null or stale, which used to report a running loopMIDI with both ports as "ports_missing".
+        var runtime = _driver.InspectLoopMidi();
+        var ports = runtime.ObservedPorts;
         var midiInput = ports.Any(port => port.IsInput && port.Name.Equals(CubaseConstants.OutputPortName, StringComparison.OrdinalIgnoreCase));
         var midiOutput = ports.Any(port => !port.IsInput && port.Name.Equals(CubaseConstants.InputPortName, StringComparison.OrdinalIgnoreCase));
         var restartRequired = process.Running && !driverOnline && runtime is { PortsAvailable: true, StartedByBroker: true };

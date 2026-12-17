@@ -367,7 +367,9 @@ public sealed class FakeDriver : ICubaseDriver
     public JsonObject EventState => State;
     public DriverHelloInfo? Hello => new(ContractVersion, "fake-build", "15.0.20",
         new JsonObject { ["api_1_3_plugin_manager"] = DriverPluginCatalog is not null, ["plugin_catalog"] = DriverPluginCatalog is not null }, SessionId, Epoch);
-    public LoopMidiRuntimeSnapshot? LoopMidiSnapshot => null;
+    public LoopMidiRuntimeSnapshot? LoopMidiSnapshot { get; set; }
+    public LoopMidiRuntimeSnapshot InspectLoopMidi() => LoopMidiSnapshot ?? new LoopMidiRuntimeSnapshot(
+        false, false, false, "not_checked", [], [], false, false);
     public long StaleFramesDiscarded => 0;
     public string? LastTransportError => null;
     public IReadOnlyList<MidiPortSnapshot> EnumeratePorts() => [];

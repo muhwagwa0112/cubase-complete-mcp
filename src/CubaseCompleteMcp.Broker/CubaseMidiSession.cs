@@ -27,6 +27,8 @@ public interface ICubaseDriver
     JsonObject EventState { get; }
     DriverHelloInfo? Hello { get; }
     LoopMidiRuntimeSnapshot? LoopMidiSnapshot { get; }
+    /// <summary>Fresh, non-starting inspection of the loopMIDI process, ports and configuration.</summary>
+    LoopMidiRuntimeSnapshot InspectLoopMidi();
     long StaleFramesDiscarded { get; }
     string? LastTransportError { get; }
     IReadOnlyList<MidiPortSnapshot> EnumeratePorts();
@@ -69,6 +71,12 @@ public sealed class CubaseMidiSession : ICubaseDriver
     public LoopMidiRuntimeSnapshot? LoopMidiSnapshot { get; private set; }
     public string? LastTransportError => _transport.LastError;
     public IReadOnlyList<MidiPortSnapshot> EnumeratePorts() => _transport.EnumeratePorts();
+
+    public LoopMidiRuntimeSnapshot InspectLoopMidi()
+    {
+        LoopMidiSnapshot = _loopMidi.Inspect(_transport.EnumeratePorts, LoopMidiSnapshot);
+        return LoopMidiSnapshot;
+    }
 
     public JsonObject EventState
     {

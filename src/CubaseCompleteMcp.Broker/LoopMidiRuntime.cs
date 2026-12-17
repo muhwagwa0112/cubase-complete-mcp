@@ -150,6 +150,26 @@ public sealed class LoopMidiRuntime
         }
     }
 
+    /// <summary>
+    /// Re-reads loopMIDI's process, actual MIDI ports and configured port names without starting anything.
+    /// Status must not depend on a previous handshake or on Cubase being open.
+    /// </summary>
+    public LoopMidiRuntimeSnapshot Inspect(Func<IReadOnlyList<MidiPortSnapshot>> enumeratePorts,
+        LoopMidiRuntimeSnapshot? previous = null)
+    {
+        var ports = enumeratePorts().ToArray();
+        var installed = _environment.FileExists(ExecutablePath);
+        var running = _environment.IsProcessRunning();
+        var portsAvailable = HasRequiredPorts(ports);
+        var result = portsAvailable
+            ? (previous?.StartedByBroker == true ? "started_ports_ready" : "ready_existing")
+            : !installed ? "loopmidi_missing"
+            : running ? "process_running_ports_missing"
+            : "process_not_running_ports_missing";
+        return new LoopMidiRuntimeSnapshot(installed, running, previous?.AutostartAttempted ?? false,
+            result, _environment.GetConfiguredPorts(), ports, portsAvailable, previous?.StartedByBroker ?? false);
+    }
+
     private async Task<MidiPortSnapshot[]> WaitForPortsAsync(
         Func<IReadOnlyList<MidiPortSnapshot>> enumeratePorts, CancellationToken cancellationToken)
     {
