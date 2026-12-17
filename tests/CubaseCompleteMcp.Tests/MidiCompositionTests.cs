@@ -247,6 +247,85 @@ public sealed class MidiCompositionTests : IDisposable
     }
 
     [Fact]
+    public void Humanize_IsPerEventDeterministicAndStaysInsideOwnerBounds()
+    {
+        const string baselineSession = "humanize-baseline";
+        const string earlierSession = "humanize-earlier";
+        var baseline = CreateHumanizeScenario(baselineSession, includeEarlierEvent: false);
+        var withEarlier = CreateHumanizeScenario(earlierSession, includeEarlierEvent: true);
+        HumanizeScenario(baseline, baselineSession);
+        HumanizeScenario(withEarlier, earlierSession);
+
+        var baselineDocument = _service.Execute("get", new JsonObject { ["document_id"] = baseline.DocumentId }, baselineSession)["document"]!;
+        var earlierDocument = _service.Execute("get", new JsonObject { ["document_id"] = withEarlier.DocumentId }, earlierSession)["document"]!;
+        foreach (var id in new[] { "stable-direct", "direct-edge-5", "stable-part", "part-edge" })
+        {
+            var before = FindEvent(baselineDocument, id);
+            var after = FindEvent(earlierDocument, id);
+            Assert.Equal(before["tick"]!.GetValue<long>(), after["tick"]!.GetValue<long>());
+            Assert.Equal(before["velocity"]!.GetValue<int>(), after["velocity"]!.GetValue<int>());
+            Assert.Equal(before["duration_ticks"]!.GetValue<long>(), after["duration_ticks"]!.GetValue<long>());
+        }
+
+        var stableDirect = FindEvent(baselineDocument, "stable-direct");
+        Assert.Equal(0, stableDirect["tick"]!.GetValue<long>());
+        Assert.Equal(100, stableDirect["duration_ticks"]!.GetValue<long>());
+        var directEdge = FindEvent(baselineDocument, "direct-edge-5");
+        Assert.Equal(MidiCompositionService.MaximumTick - 100, directEdge["tick"]!.GetValue<long>());
+        Assert.Equal(100, directEdge["duration_ticks"]!.GetValue<long>());
+        var stablePart = FindEvent(baselineDocument, "stable-part");
+        Assert.Equal(798, stablePart["tick"]!.GetValue<long>());
+        Assert.Equal(100, stablePart["duration_ticks"]!.GetValue<long>());
+        var partEdge = FindEvent(baselineDocument, "part-edge");
+        Assert.Equal(860, partEdge["tick"]!.GetValue<long>());
+        Assert.Equal(100, partEdge["duration_ticks"]!.GetValue<long>());
+        Assert.All(new[] { stableDirect, directEdge, stablePart, partEdge },
+            item => Assert.InRange(item["velocity"]!.GetValue<int>(), 1, 127));
+    }
+
+    [Fact]
+    public void Quantize_ClampsOnsetToOwnerAndRejectsDurationThatExceedsIt()
+    {
+        const string session = "quantize-owner-boundary";
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Quantize Boundary" }, session);
+        var documentId = created["summary"]!["id"]!.GetValue<string>();
+        var trackId = _service.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead", ["channel"] = 0
+        }, session)["target_id"]!.GetValue<string>();
+        var partId = _service.Execute("create_part", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["name"] = "Phrase",
+            ["start_tick"] = 480, ["length_ticks"] = 960
+        }, session)["target_id"]!.GetValue<string>();
+        _service.Execute("add_notes", WithTarget(documentId, trackId, partId, new JsonArray
+        {
+            NoteJson(850, 100, 60, 90, "edge"),
+            NoteJson(0, 900, 62, 90, "long")
+        }), session);
+
+        var quantized = _service.Execute("quantize", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["part_id"] = partId,
+            ["grid_ticks"] = 1200, ["strength"] = 1.0
+        }, session);
+        Assert.Equal(1, quantized["affected_events"]!.GetValue<int>());
+        var afterValid = _service.Execute("get", new JsonObject { ["document_id"] = documentId }, session)["document"]!;
+        Assert.Equal(860, FindEvent(afterValid, "edge")["tick"]!.GetValue<long>());
+        Assert.Equal(100, FindEvent(afterValid, "edge")["duration_ticks"]!.GetValue<long>());
+
+        var beforeInvalid = GetJson(documentId, session);
+        var error = Assert.Throws<PlanException>(() => _service.Execute("quantize", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["part_id"] = partId,
+            ["grid_ticks"] = 1200, ["strength"] = 1.0, ["quantize_duration"] = true
+        }, session));
+        Assert.Equal(ErrorCodes.InvalidArgument, error.Code);
+        Assert.Contains("owner length", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(beforeInvalid, GetJson(documentId, session));
+    }
+
+    [Fact]
     public void Documents_AreSessionIsolated_AndOverwriteRequiresExplicitFlag()
     {
         var created = _service.Execute("create", new JsonObject { ["name"] = "Private" }, "session-a");
@@ -363,10 +442,66 @@ public sealed class MidiCompositionTests : IDisposable
     private string GetJson(string documentId, string session) =>
         _service.Execute("get", new JsonObject { ["document_id"] = documentId }, session).ToJsonString();
 
-    private static JsonObject NoteJson(long tick, long durationTicks = 10, int note = 60, int velocity = 90) => new()
+    private static JsonObject NoteJson(long tick, long durationTicks = 10, int note = 60, int velocity = 90,
+        string? id = null)
     {
-        ["type"] = "note", ["tick"] = tick, ["duration_ticks"] = durationTicks, ["note"] = note, ["velocity"] = velocity
-    };
+        var item = new JsonObject
+        {
+            ["type"] = "note", ["tick"] = tick, ["duration_ticks"] = durationTicks, ["note"] = note, ["velocity"] = velocity
+        };
+        if (id is not null) item["id"] = id;
+        return item;
+    }
+
+    private (string DocumentId, string TrackId, string PartId) CreateHumanizeScenario(string session, bool includeEarlierEvent)
+    {
+        var created = _service.Execute("create_document", new JsonObject { ["name"] = "Humanize Determinism" }, session);
+        var documentId = created["summary"]!["id"]!.GetValue<string>();
+        var trackId = _service.Execute("add_track", new JsonObject
+        {
+            ["document_id"] = documentId, ["name"] = "Lead", ["channel"] = 0
+        }, session)["target_id"]!.GetValue<string>();
+        var partId = _service.Execute("create_part", new JsonObject
+        {
+            ["document_id"] = documentId, ["track_id"] = trackId, ["name"] = "Phrase",
+            ["start_tick"] = 480, ["length_ticks"] = 960
+        }, session)["target_id"]!.GetValue<string>();
+
+        var direct = new JsonArray();
+        if (includeEarlierEvent) direct.Add(NoteJson(0, 10, 50, 80, "earlier-extra"));
+        direct.Add(NoteJson(200, 100, 60, 90, "stable-direct"));
+        direct.Add(NoteJson(MidiCompositionService.MaximumTick - 100, 100, 62, 90, "direct-edge-5"));
+        _service.Execute("add_notes", WithTarget(documentId, trackId, null, direct), session);
+        _service.Execute("add_notes", WithTarget(documentId, trackId, partId, new JsonArray
+        {
+            NoteJson(100, 100, 64, 90, "stable-part"),
+            NoteJson(860, 100, 67, 90, "part-edge")
+        }), session);
+        return (documentId, trackId, partId);
+    }
+
+    private void HumanizeScenario((string DocumentId, string TrackId, string PartId) scenario, string session)
+    {
+        _service.Execute("humanize", new JsonObject
+        {
+            ["document_id"] = scenario.DocumentId, ["track_id"] = scenario.TrackId,
+            ["timing_ticks"] = 1000, ["velocity"] = 20, ["seed"] = 42
+        }, session);
+        _service.Execute("humanize", new JsonObject
+        {
+            ["document_id"] = scenario.DocumentId, ["track_id"] = scenario.TrackId, ["part_id"] = scenario.PartId,
+            ["timing_ticks"] = 1000, ["velocity"] = 20, ["seed"] = 42
+        }, session);
+    }
+
+    private static JsonObject FindEvent(JsonNode document, string id)
+    {
+        var track = document["tracks"]![1]!;
+        return track["events"]!.AsArray()
+            .Concat(track["parts"]![0]!["events"]!.AsArray())
+            .Select(node => node!.AsObject())
+            .Single(item => item["id"]!.GetValue<string>() == id);
+    }
 
     private static JsonObject WithTarget(string documentId, string trackId, string? partId, JsonArray events)
     {

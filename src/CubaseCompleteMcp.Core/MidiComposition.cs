@@ -358,15 +358,26 @@ public sealed class MidiCompositionService
         if (grid <= 0) throw new ArgumentOutOfRangeException(nameof(arguments), "grid_ticks must be positive.");
         if (strength is < 0 or > 1 || swing is < -1 or > 1) throw new ArgumentOutOfRangeException(nameof(arguments), "strength must be 0..1 and swing -1..1.");
         var changed = 0;
+        var ownerLength = part?.LengthTicks ?? MaximumTick;
+        var quantizeDuration = arguments["quantize_duration"]?.GetValue<bool>() == true;
         foreach (var item in SelectEvents(track, part, arguments).Where(item => item.Type == "note"))
         {
+            var originalTick = item.Tick;
+            var originalDuration = item.DurationTicks;
             var index = (long)Math.Round(item.Tick / (double)grid, MidpointRounding.AwayFromZero);
             var target = checked(index * grid);
             if ((index & 1) == 1) target = checked(target + (long)Math.Round(grid * 0.5 * swing));
             var quantized = Math.Clamp(item.Tick + (long)Math.Round((target - item.Tick) * strength), 0, MaximumTick);
-            if (quantized != item.Tick) { item.Tick = quantized; changed++; }
-            if (arguments["quantize_duration"]?.GetValue<bool>() == true)
-                item.DurationTicks = Math.Max(1, (long)Math.Round(item.DurationTicks / (double)grid) * grid);
+            var duration = originalDuration;
+            if (quantizeDuration)
+                duration = Math.Max(1, (long)Math.Round(originalDuration / (double)grid) * grid);
+            if (duration > ownerLength)
+                throw new PlanException(ErrorCodes.InvalidArgument,
+                    $"Quantized note duration {duration} exceeds its owner length {ownerLength} ticks.");
+            quantized = Math.Clamp(quantized, 0, ownerLength - duration);
+            if (quantized != originalTick || duration != originalDuration) changed++;
+            item.Tick = quantized;
+            item.DurationTicks = duration;
         }
         return changed;
     }
@@ -390,15 +401,37 @@ public sealed class MidiCompositionService
         var timing = Math.Clamp(arguments["timing_ticks"]?.GetValue<int>() ?? 0, 0, 9600);
         var velocity = Math.Clamp(arguments["velocity"]?.GetValue<int>() ?? 0, 0, 127);
         var seed = arguments["seed"]?.GetValue<int>() ?? 0;
-        var random = new Random(seed);
         var changed = 0;
+        var ownerLength = part?.LengthTicks ?? MaximumTick;
         foreach (var item in SelectEvents(track, part, arguments).Where(item => item.Type == "note"))
         {
-            if (timing > 0) item.Tick = Math.Clamp(item.Tick + random.Next(-timing, timing + 1), 0, MaximumTick);
-            if (velocity > 0) item.Velocity = Math.Clamp((item.Velocity ?? 100) + random.Next(-velocity, velocity + 1), 1, 127);
-            changed++;
+            var originalTick = item.Tick;
+            var originalVelocity = item.Velocity ?? 100;
+            if (timing > 0)
+            {
+                var delta = DeterministicSignedDelta(seed, item.Id, "timing", timing);
+                item.Tick = Math.Clamp(item.Tick + delta, 0, ownerLength - item.DurationTicks);
+            }
+            if (velocity > 0)
+            {
+                var delta = DeterministicSignedDelta(seed, item.Id, "velocity", velocity);
+                item.Velocity = Math.Clamp(originalVelocity + delta, 1, 127);
+            }
+            if (item.Tick != originalTick || (item.Velocity ?? 100) != originalVelocity) changed++;
         }
         return changed;
+    }
+
+    private static int DeterministicSignedDelta(int seed, string eventId, string purpose, int maxAbsDelta)
+    {
+        if (maxAbsDelta <= 0) return 0;
+        var input = Encoding.UTF8.GetBytes(
+            $"humanize:v2:{seed.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{purpose}:{eventId}");
+        var hash = SHA256.HashData(input);
+        ulong raw = 0;
+        for (var index = 0; index < 8; index++) raw = (raw << 8) | hash[index];
+        var span = (ulong)(2L * maxAbsDelta + 1L);
+        return (int)(raw % span) - maxAbsDelta;
     }
 
     private JsonObject ReplaceRange(JsonObject arguments, string session, Action beforeEffect)
@@ -486,8 +519,8 @@ public sealed class MidiCompositionService
     }
 
     /// <summary>
-    /// Compares a stored document with a Standard MIDI File exported back from Cubase (the official export path),
-    /// using canonical note/CC/timing content. This is the content_roundtrip_verified evidence for an import.
+    /// Performs an advisory local comparison of a stored document with a caller-supplied MIDI file. This is not
+    /// evidence that Cubase imported or exported the file and never establishes content-roundtrip verification.
     /// </summary>
     private JsonObject CompareFile(JsonObject arguments, string session)
     {
@@ -497,6 +530,7 @@ public sealed class MidiCompositionService
         var exported = StandardMidiFile.Read(bytes, Path.GetFileNameWithoutExtension(path));
         var comparison = MidiImportCausality.Compare(document, exported);
         comparison["document_id"] = document.Id;
+        comparison["path_provenance"] = "caller_supplied_not_linked_to_import_or_export";
         comparison["exported_path"] = path;
         comparison["exported_sha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         comparison["source_sha256"] = Convert.ToHexString(SHA256.HashData(StandardMidiFile.Write(document))).ToLowerInvariant();

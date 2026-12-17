@@ -84,6 +84,36 @@ public sealed class StandardMidiFileTests
         Assert.Contains("24-bit", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void Reader_ImportedEventIdsAreUniqueAcrossTracks()
+    {
+        var document = new MidiCompositionDocument
+        {
+            Id = "midi_import_ids", Name = "Import IDs", Ppq = 480,
+            Tracks =
+            [
+                new MidiCompositionTrack
+                {
+                    Id = "first", Name = "First", Channel = 0,
+                    Events = [Note("original-first", 0, 480, 60, 100)]
+                },
+                new MidiCompositionTrack
+                {
+                    Id = "second", Name = "Second", Channel = 1,
+                    Events = [Note("original-second", 0, 480, 67, 100), Note("original-second-2", 480, 480, 67, 90)]
+                }
+            ]
+        };
+
+        var imported = StandardMidiFile.Read(StandardMidiFile.Write(document));
+        var ids = imported.Tracks.SelectMany(track => track.Events).Select(item => item.Id).ToArray();
+
+        Assert.Equal(3, ids.Length);
+        Assert.Equal(ids.Length, ids.Distinct(StringComparer.Ordinal).Count());
+        Assert.Contains(ids, id => id.StartsWith("evt_import_t0000_", StringComparison.Ordinal));
+        Assert.Contains(ids, id => id.StartsWith("evt_import_t0001_", StringComparison.Ordinal));
+    }
+
     private static MidiCompositionDocument Document(params MidiCompositionEvent[] events) => new()
     {
         Id = "midi_wire_test", Name = "Wire Test", Ppq = 480,

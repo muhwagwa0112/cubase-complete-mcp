@@ -620,22 +620,34 @@ public sealed class G04WorkflowTests
     }
 
     [Fact]
-    public async Task MIDI04_ContentRoundtripComparesNotesCcAndTimingOnly()
+    public async Task MIDI04_LocalCompareIsAdvisoryAndTrackAware()
     {
         var (harness, documentId) = await ComposeAsync();
         using var _ = harness;
         var source = harness.Compositions.LoadDocument(documentId, "session-a");
         var renamed = StandardMidiFile.Read(StandardMidiFile.Write(MidiImportCausality.TaggedCopy(source, MidiImportCausality.Plan(source, Guid.NewGuid().ToString()))));
-        Assert.True(MidiImportCausality.Compare(source, renamed)["content_equal"]!.GetValue<bool>());
+        var local = MidiImportCausality.Compare(source, renamed);
+        Assert.True(local["events_equal"]!.GetValue<bool>());
+        Assert.False(local["host_verified"]!.GetValue<bool>());
+        Assert.False(local["causal_evidence"]!.GetValue<bool>());
+        Assert.Equal("local_file_only", local["comparison_scope"]!.GetValue<string>());
+        Assert.Equal("unknown", local["message_order"]!.GetValue<string>());
+        Assert.False(local.ContainsKey("level"));
+        Assert.False(local.ContainsKey("content_equal"));
         renamed.Tracks[1].Events.First(item => item.Type == "note").Note = 61;
         var changed = MidiImportCausality.Compare(source, renamed);
-        Assert.False(changed["content_equal"]!.GetValue<bool>());
+        Assert.False(changed["events_equal"]!.GetValue<bool>());
         Assert.NotEmpty(changed["missing_examples"]!.AsArray());
 
         var exportPath = Path.Combine(harness.Root, "exported.mid");
         await harness.SendAsync("midi.compose", new JsonObject { ["action"] = "export_file", ["document_id"] = documentId, ["path"] = exportPath });
         var compared = await harness.SendAsync("midi.compose", new JsonObject { ["action"] = "compare_file", ["document_id"] = documentId, ["path"] = exportPath });
-        Assert.Equal(MidiVerificationLevels.ContentRoundtripVerified, compared.Data!["level"]!.GetValue<string>());
+        Assert.True(compared.Data!["events_equal"]!.GetValue<bool>());
+        Assert.False(compared.Data["host_verified"]!.GetValue<bool>());
+        Assert.False(compared.Data["causal_evidence"]!.GetValue<bool>());
+        Assert.Equal("local_file_only", compared.Data["comparison_scope"]!.GetValue<string>());
+        Assert.Equal("caller_supplied_not_linked_to_import_or_export", compared.Data["path_provenance"]!.GetValue<string>());
+        Assert.Null(compared.Data!["level"]);
         Assert.NotNull(compared.Data["exported_sha256"]);
     }
 

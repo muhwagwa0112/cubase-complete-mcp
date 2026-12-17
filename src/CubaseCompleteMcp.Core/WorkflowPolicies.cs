@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace CubaseCompleteMcp.Core;
@@ -185,7 +186,9 @@ public static class MidiImportCausality
         return !track.Events.Concat(track.Parts.SelectMany(part => part.Events)).Any(IsChannelEvent);
     }
 
-    public static bool IsChannelEvent(MidiCompositionEvent item) => item.Type.ToLowerInvariant() is "note" or "cc"
+    public static bool IsChannelEvent(MidiCompositionEvent item) => IsChannelType(item.Type);
+
+    private static bool IsChannelType(string type) => type.ToLowerInvariant() is "note" or "cc"
         or "control_change" or "program" or "program_change" or "pitch_bend" or "channel_pressure" or "poly_pressure";
 
     public static ImportExpectation Plan(MidiCompositionDocument document, string operationId)
@@ -214,7 +217,7 @@ public static class MidiImportCausality
         return copy;
     }
 
-    /// <summary>Order-independent digest of channel and map events per track (names and host metadata excluded).</summary>
+    /// <summary>Order-independent digest of modeled musical events, indexed by track (track names excluded).</summary>
     public static string CanonicalDigest(MidiCompositionDocument document) =>
         Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n",
             CanonicalEvents(document).Select(line => line))))).ToLowerInvariant();
@@ -222,60 +225,153 @@ public static class MidiImportCausality
     public static IReadOnlyList<string> CanonicalEvents(MidiCompositionDocument document)
     {
         var lines = new List<string>();
-        var ordinal = 0;
-        foreach (var track in document.Tracks)
+        for (var index = 0; index < document.Tracks.Count; index++)
         {
-            var events = track.Events.Select(item => (item, offset: 0L))
-                .Concat(track.Parts.SelectMany(part => part.Events.Select(item => (item, offset: part.StartTick))))
-                .Where(pair => IsChannelEvent(pair.item) || pair.item.Type.ToLowerInvariant() is "tempo" or "time_signature")
-                .Select(pair => Canonical(pair.item, pair.offset, track.Channel, document.Ppq))
-                .OrderBy(line => line, StringComparer.Ordinal).ToArray();
-            if (events.Length == 0) continue;
-            lines.Add($"track#{ordinal++}");
+            var events = CanonicalTrackEvents(document, document.Tracks[index]);
+            lines.Add(JsonSerializer.Serialize(new object?[] { "track", index, events.Length }));
             lines.AddRange(events);
         }
         return lines;
     }
 
-    /// <summary>Compares note/CC/timing content of a source document and a file exported back from Cubase.</summary>
+    /// <summary>
+    /// Advisory, caller-supplied-file comparison only. It never establishes host import/export causality, track
+    /// identity assignment, or same-tick message order, and therefore never returns a verification level.
+    /// </summary>
     public static JsonObject Compare(MidiCompositionDocument source, MidiCompositionDocument exported)
     {
-        var expected = CanonicalEvents(source).Where(line => !line.StartsWith("track#", StringComparison.Ordinal)
-            && !line.StartsWith("tempo", StringComparison.Ordinal) && !line.StartsWith("time_signature", StringComparison.Ordinal))
-            .OrderBy(line => line, StringComparer.Ordinal).ToArray();
-        var actual = CanonicalEvents(exported).Where(line => !line.StartsWith("track#", StringComparison.Ordinal)
-            && !line.StartsWith("tempo", StringComparison.Ordinal) && !line.StartsWith("time_signature", StringComparison.Ordinal))
-            .OrderBy(line => line, StringComparer.Ordinal).ToArray();
-        var missing = expected.Except(actual, StringComparer.Ordinal).Take(20).ToArray();
-        var extra = actual.Except(expected, StringComparer.Ordinal).Take(20).ToArray();
-        var equal = expected.SequenceEqual(actual, StringComparer.Ordinal);
+        var trackCountEqual = source.Tracks.Count == exported.Tracks.Count;
+        var expectedTotal = 0;
+        var actualTotal = 0;
+        var tracksEqual = true;
+        var missing = new List<string>();
+        var extra = new List<string>();
+        var perTrack = new JsonArray();
+        for (var index = 0; index < Math.Max(source.Tracks.Count, exported.Tracks.Count); index++)
+        {
+            var expected = index < source.Tracks.Count ? CanonicalTrackEvents(source, source.Tracks[index]) : [];
+            var actual = index < exported.Tracks.Count ? CanonicalTrackEvents(exported, exported.Tracks[index]) : [];
+            expectedTotal += expected.Length;
+            actualTotal += actual.Length;
+            var equal = expected.SequenceEqual(actual, StringComparer.Ordinal);
+            tracksEqual &= equal;
+            var trackMissing = MissingFrom(expected, actual);
+            var trackExtra = MissingFrom(actual, expected);
+            missing.AddRange(trackMissing.Take(20).Select(line => $"track {index}: {line}"));
+            extra.AddRange(trackExtra.Take(20).Select(line => $"track {index}: {line}"));
+            perTrack.Add(new JsonObject
+            {
+                ["track_index"] = index,
+                ["expected_event_count"] = expected.Length,
+                ["actual_event_count"] = actual.Length,
+                ["equal"] = equal,
+                ["missing_examples"] = StringArray(trackMissing.Take(20)),
+                ["unexpected_examples"] = StringArray(trackExtra.Take(20))
+            });
+        }
+        var eventsEqual = trackCountEqual && tracksEqual;
         return new JsonObject
         {
-            ["content_equal"] = equal,
-            ["level"] = equal ? MidiVerificationLevels.ContentRoundtripVerified : MidiVerificationLevels.PartsObserved,
-            ["expected_event_count"] = expected.Length, ["actual_event_count"] = actual.Length,
-            ["missing_examples"] = new JsonArray(missing.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()),
-            ["unexpected_examples"] = new JsonArray(extra.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()),
-            ["normalization"] = "track names, text/meta events and end-of-track are excluded; ticks are scaled to 480 PPQ"
+            ["comparison_scope"] = "local_file_only",
+            ["host_verified"] = false,
+            ["causal_evidence"] = false,
+            ["events_equal"] = eventsEqual,
+            ["track_count_equal"] = trackCountEqual,
+            ["track_structure_equal"] = trackCountEqual,
+            ["message_order"] = "unknown",
+            ["timing_precision"] = "exact_rational_quarters",
+            ["expected_event_count"] = expectedTotal,
+            ["actual_event_count"] = actualTotal,
+            ["missing_examples"] = StringArray(missing.Take(20)),
+            ["unexpected_examples"] = StringArray(extra.Take(20)),
+            ["per_track"] = perTrack,
+            ["unverified_dimensions"] = StringArray(
+            [
+                "host_import_causality", "host_project_and_export_provenance", "track_identity_assignment",
+                "same_tick_message_order", "sysex_framing", "time_signature_clocks_and_32nds"
+            ]),
+            ["normalization"] =
+                "actual track indexes and empty tracks preserved; track names and part boundaries ignored; " +
+                "exact rational quarter-note ticks and durations; order-independent multiset per track; " +
+                "release velocity and modeled tempo/key/text/meta/SysEx payloads compared"
         };
     }
 
+    private static string[] CanonicalTrackEvents(MidiCompositionDocument document, MidiCompositionTrack track) =>
+        track.Events.Select(item => (Item: item, Offset: 0L))
+            .Concat(track.Parts.SelectMany(part => part.Events.Select(item => (Item: item, Offset: part.StartTick))))
+            .Where(pair => IsComparable(pair.Item.Type))
+            .Select(pair => Canonical(pair.Item, pair.Offset, track.Channel, document.Ppq))
+            .OrderBy(line => line, StringComparer.Ordinal)
+            .ToArray();
+
+    private static bool IsComparable(string type) =>
+        IsChannelType(type)
+        || type.ToLowerInvariant() is "tempo" or "time_signature" or "key_signature" or "marker" or "lyric"
+            or "text" or "sysex" or "meta";
+
     private static string Canonical(MidiCompositionEvent item, long offset, int trackChannel, int ppq)
     {
-        long Scale(long tick) => (long)Math.Round(tick * 480.0 / ppq);
+        var type = item.Type.ToLowerInvariant();
         var channel = item.Channel ?? trackChannel;
-        var tick = Scale(item.Tick + offset);
-        return item.Type.ToLowerInvariant() switch
+        var tick = ExactQuarter(checked(item.Tick + offset), ppq);
+        object?[] fields = type switch
         {
-            "note" => $"note t={tick} d={Scale(item.DurationTicks)} ch={channel} n={item.Note} v={item.Velocity}",
-            "cc" or "control_change" => $"cc t={tick} ch={channel} c={item.Controller} v={item.Value}",
-            "program" or "program_change" => $"program t={tick} ch={channel} p={item.Program}",
-            "pitch_bend" => $"pitch_bend t={tick} ch={channel} b={item.Bend}",
-            "channel_pressure" => $"channel_pressure t={tick} ch={channel} p={item.Pressure}",
-            "poly_pressure" => $"poly_pressure t={tick} ch={channel} n={item.Note} p={item.Pressure}",
-            "tempo" => $"tempo t={tick} bpm={item.Bpm:0.###}",
-            "time_signature" => $"time_signature t={tick} {item.Numerator}/{item.Denominator}",
-            _ => $"{item.Type} t={tick}"
+            "note" =>
+            [
+                "note", tick, ExactQuarter(item.DurationTicks, ppq), channel, item.Note,
+                item.Velocity ?? 100, item.ReleaseVelocity ?? 64
+            ],
+            "cc" or "control_change" => ["cc", tick, channel, item.Controller, item.Value],
+            "program" or "program_change" => ["program", tick, channel, item.Program],
+            "pitch_bend" => ["pitch_bend", tick, channel, item.Bend],
+            "channel_pressure" => ["channel_pressure", tick, channel, item.Pressure],
+            "poly_pressure" => ["poly_pressure", tick, channel, item.Note, item.Pressure],
+            "tempo" => ["tempo", tick, MidiCompositionService.TempoMicrosecondsPerQuarter(item.Bpm)],
+            "time_signature" => ["time_signature", tick, item.Numerator, item.Denominator],
+            "key_signature" => ["key_signature", tick, item.KeySharpsFlats ?? 0, item.Minor ?? false],
+            "marker" or "lyric" or "text" => [type, tick, item.Text ?? string.Empty],
+            "sysex" => ["sysex", tick, Hex(item.DataHex)],
+            "meta" => ["meta", tick, item.MetaType, Hex(item.DataHex)],
+            _ => [type, tick]
         };
+        return JsonSerializer.Serialize(fields);
     }
+
+    private static string ExactQuarter(long ticks, int ppq)
+    {
+        if (ticks == 0) return "0/1";
+        var divisor = Gcd(Math.Abs(ticks), ppq);
+        return $"{ticks / divisor}/{ppq / divisor}";
+    }
+
+    private static long Gcd(long left, long right)
+    {
+        while (right != 0)
+        {
+            var remainder = left % right;
+            left = right;
+            right = remainder;
+        }
+        return left;
+    }
+
+    private static string Hex(string? value) =>
+        Convert.ToHexString(MidiCompositionService.ParseHex(value ?? string.Empty)).ToLowerInvariant();
+
+    private static List<string> MissingFrom(string[] expected, string[] actual)
+    {
+        var remaining = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var line in actual) remaining[line] = remaining.GetValueOrDefault(line) + 1;
+        var missing = new List<string>();
+        foreach (var line in expected)
+        {
+            if (remaining.TryGetValue(line, out var count) && count > 0) remaining[line] = count - 1;
+            else missing.Add(line);
+        }
+        return missing;
+    }
+
+    private static JsonArray StringArray(IEnumerable<string> values) =>
+        new(values.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
 }

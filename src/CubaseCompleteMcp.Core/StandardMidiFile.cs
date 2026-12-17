@@ -218,7 +218,14 @@ public static class StandardMidiFile
             while (pair.Value.TryDequeue(out var note))
                 track.Events.Add(NewEvent("note", note.Tick, note.Sequence, pair.Key.Channel, pair.Key.Note,
                     note.Velocity, duration: Math.Max(1, tick - note.Tick), releaseVelocity: 0));
-        track.Events.Sort(static (left, right) => left.Tick.CompareTo(right.Tick));
+        track.Events = track.Events.OrderBy(item => item.Tick).ToList();
+        foreach (var item in track.Events)
+        {
+            var suffix = item.Id.StartsWith("evt_import_", StringComparison.Ordinal)
+                ? item.Id["evt_import_".Length..]
+                : "unknown";
+            item.Id = $"evt_import_t{index:x4}_{suffix}";
+        }
         return track;
     }
 
