@@ -13,7 +13,7 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Windows, Cubase (Help > About, e.g. 15.0.30), MCP release ID, loopMIDI, and MCP client (Codex, Claude Code, Claude Desktop).
+      description: Windows, Cubase (Help > About, e.g. 15.0.30), MCP release ID, loopMIDI, and MCP client (e.g. Codex or another local stdio MCP client).
     validations:
       required: true
   - type: textarea

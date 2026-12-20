@@ -22,7 +22,7 @@ How to install Cubase Complete MCP, connect it to Cubase and an MCP client, and 
 | Cubase | Cubase 15. **15.0.30 or later** (MIDI Remote API 1.3) for the plug-in catalog and plug-in assignment; on 15.0.10 everything else works and plug-in assignment is refused. Cubase 16-style process/preferences folders are discovered on a best-effort basis but are not live-validated. Use `CUBASE_COMPLETE_MCP_CUBASE_VERSION=16` to force a version candidate if both are installed |
 | Runtime | [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0) |
 | MIDI | [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) by Tobias Erichsen |
-| MCP client | Codex, Claude Code, Claude Desktop, or any MCP client that runs a local stdio server |
+| MCP client | Codex, or any MCP client that runs a local stdio server |
 
 Nothing listens on the network. The server talks to a per-user broker over a named pipe; the broker talks to Cubase
 through two loopMIDI ports and Cubase's own windows.
@@ -82,13 +82,7 @@ Use the absolute path of `CubaseCompleteMcp.Server.exe` in the release folder. T
 .\CubaseCompleteMcp.Cli.exe register-codex --release .   # backs up the previous registration first
 ```
 
-**Claude Code**
-
-```powershell
-claude mcp add --scope user cubase-complete -- "C:\Users\<you>\AppData\Local\CubaseCompleteMcp\releases\<release-id>\CubaseCompleteMcp.Server.exe"
-```
-
-**Claude Desktop** (`%APPDATA%\Claude\claude_desktop_config.json`)
+**Generic stdio MCP client**
 
 ```json
 {

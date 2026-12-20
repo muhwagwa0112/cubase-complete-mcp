@@ -21,7 +21,7 @@ Requirements: Windows 10/11, Cubase 15 (15.0.30 or later for plug-in tools; Cuba
 1. Download `cubase-complete-mcp-<version>-windows.zip` from the [latest release](https://github.com/muhwagwa0112/cubase-complete-mcp/releases/latest) and extract it to a permanent folder.
 2. In loopMIDI, create the ports `CubaseMCP To Cubase` and `CubaseMCP From Cubase`.
 3. Close Cubase, run `CubaseCompleteMcp.Cli.exe setup`, start Cubase and open a project.
-4. Register `CubaseCompleteMcp.Server.exe` with your MCP client (`CubaseCompleteMcp.Cli.exe register-codex --release .` for Codex, `claude mcp add` for Claude Code, or `claude_desktop_config.json` for Claude Desktop).
+4. Register `CubaseCompleteMcp.Server.exe` with your MCP client (`CubaseCompleteMcp.Cli.exe register-codex --release .` for Codex, or configure your local stdio MCP client).
 5. Ask your agent to "check the Cubase connection" (`cubase_status`) and to "list the tracks".
 
 The [usage guide](docs/USAGE.md) covers every step, the tools, result handling, WAV export setup, updating and troubleshooting.
@@ -114,4 +114,6 @@ If the project is useful to you, you can support it on [Ko-fi](https://ko-fi.com
 
 ## License
 
-[MIT](LICENSE). Cubase and Steinberg are trademarks of Steinberg Media Technologies GmbH; this project is not affiliated with or endorsed by Steinberg. loopMIDI is a product of Tobias Erichsen.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`). Cubase and Steinberg are trademarks of Steinberg Media Technologies GmbH; this project is not affiliated with or endorsed by Steinberg. loopMIDI is a product of Tobias Erichsen.
