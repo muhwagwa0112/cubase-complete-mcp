@@ -61,7 +61,7 @@ jobs:
           [IO.File]::WriteAllText("$zip.sha256", "$zipHash  $(Split-Path $zip -Leaf)`n", [Text.Encoding]::ASCII)
           # Release notes: the CHANGELOG section of this version plus the integrity values.
           $changelog = Get-Content CHANGELOG.md -Raw
-          $section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($env:VERSION))\b.*?(?=^## |\z)").Value.Trim()
+          $section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($env:VERSION))(?:\s|\(|$).*?(?=^## |\z)").Value.Trim()
           if (-not $section) { Write-Error "CHANGELOG.md has no section for $env:VERSION"; exit 1 }
           $notes = @(
             ($section -replace '^## .*\r?\n', ''),

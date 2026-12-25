@@ -114,17 +114,28 @@ public static class CubaseInstallationResolver
     }
 
     /// <summary>
-    /// Returns the running Cubase process with the highest detected major version, then the latest start time.
-    /// The caller owns and must dispose the returned <see cref="Process"/>.
+    /// Returns the running Cubase process matching <paramref name="versionOverride"/> (when supplied) or the highest
+    /// detected major version, then the latest start time. The caller owns and must dispose the returned <see cref="Process"/>.
     /// </summary>
-    public static Process? FindLatestRunningProcess()
+    public static Process? FindLatestRunningProcess(string? versionOverride = null)
     {
+        int? requestedMajor = null;
+        if (!string.IsNullOrWhiteSpace(versionOverride))
+        {
+            var match = RequestedVersionPattern.Match(versionOverride.Trim());
+            if (!match.Success
+                || !int.TryParse(match.Groups["major"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedMajor))
+                return null;
+            requestedMajor = parsedMajor;
+        }
+
         var candidates = new List<(Process Process, int Major, DateTimeOffset Started)>();
         foreach (var process in Process.GetProcesses())
         {
             try
             {
-                if (TryParseProcessName(process.ProcessName, out var major))
+                if (TryParseProcessName(process.ProcessName, out var major)
+                    && (requestedMajor is null || major == requestedMajor.Value))
                     candidates.Add((process, major, TryReadStartTime(process)));
                 else
                     process.Dispose();
@@ -148,6 +159,20 @@ public static class CubaseInstallationResolver
     {
         using var process = FindLatestRunningProcess();
         return process is not null;
+    }
+
+    public static string? TryReadProcessVersion(Process process)
+    {
+        try
+        {
+            var info = process.MainModule?.FileVersionInfo;
+            if (!string.IsNullOrWhiteSpace(info?.ProductVersion)) return info.ProductVersion;
+            return !string.IsNullOrWhiteSpace(info?.FileVersion) ? info.FileVersion : null;
+        }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     private static string FormatPreferencesFolderName(int major, int minor) =>

@@ -133,8 +133,14 @@ public sealed partial class CubaseController
             return WorkflowResult(context, ResultStatus.Ok, ExecutionState.NotApplied,
                 new JsonObject { ["target"] = target.ToJson(), ["title"] = name }, log, "track_list");
         }
+        var activated = await _ui.ActivateCubaseAsync(cancellationToken).ConfigureAwait(false);
+        log.Add(activated.Ok ? "cubase_activated" : "cubase_not_activated", activated.Evidence);
+        if (!activated.Ok)
+            return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotStarted,
+                new JsonObject { ["target"] = target.ToJson(), ["requested_name"] = name, ["rename"] = activated.Evidence },
+                log, "ui_activation", activated.ErrorCode, activated.Message);
         if (!context.BeforeDispatch()) return ApprovalRace(context);
-        var result = await RenameSelectedAsync(context, target, name, log, cancellationToken).ConfigureAwait(false);
+        var result = await RenameSelectedAsync(context, target, name, log, cancellationToken, alreadyActivated: true).ConfigureAwait(false);
         var data = new JsonObject { ["target"] = target.ToJson(), ["requested_name"] = name, ["rename"] = result.Evidence };
         if (result.Ok) return WorkflowResult(context, ResultStatus.Ok, ExecutionState.Applied, data, log, "guarded_command+ui+track_list");
         if (result.ErrorCode is ErrorCodes.TargetChanged or "COMMAND_NOT_PERFORMABLE")
@@ -149,13 +155,16 @@ public sealed partial class CubaseController
     /// re-check before any text is typed, then a fresh read of the channel title.
     /// </summary>
     private async Task<UiStageResult> RenameSelectedAsync(ExecutionContext context, TargetIdentity target, string name,
-        WorkflowLog log, CancellationToken cancellationToken)
+        WorkflowLog log, CancellationToken cancellationToken, bool alreadyActivated = false)
     {
         var command = RequireCommand("Edit", "Rename First Selected Track");
-        // The rename field opens in Cubase's own window and takes keys only while Cubase is in front.
-        var activated = await _ui.ActivateCubaseAsync(cancellationToken).ConfigureAwait(false);
-        log.Add(activated.Ok ? "cubase_activated" : "cubase_not_activated", activated.Evidence);
-        if (!activated.Ok) return activated;
+        if (!alreadyActivated)
+        {
+            // The rename field opens in Cubase's own window and takes keys only while Cubase is in front.
+            var activated = await _ui.ActivateCubaseAsync(cancellationToken).ConfigureAwait(false);
+            log.Add(activated.Ok ? "cubase_activated" : "cubase_not_activated", activated.Evidence);
+            if (!activated.Ok) return activated;
+        }
         var reply = await _driver.SendAsync("command.execute", new JsonObject
         {
             ["id"] = command.Id, ["requires_target"] = true,
@@ -202,9 +211,11 @@ public sealed partial class CubaseController
                 null, $"File > {(action == "new" ? "New" : "Close")} was sent once. Its dialogs are left to the user and the result is not verified.");
         }
         var file = context.Plan.File!;
-        if (action is "save_as" or "export_audio" && file.Exists && !WorkflowPathPolicy.IsUnchanged(file))
-            return NotStarted(context.Request, ErrorCodes.FileChanged,
-                "The approved overwrite target changed after approval (size, time or hash). Nothing was sent.");
+        if (action is "save_as" or "export_audio" && !WorkflowPathPolicy.IsUnchanged(file))
+            return NotStarted(context.Request, file.Exists ? ErrorCodes.FileChanged : ErrorCodes.FileExists,
+                file.Exists
+                    ? "The approved overwrite target changed after approval (size, time or hash). Nothing was sent."
+                    : "A file appeared at the target path after planning and overwrite=false. Nothing was sent.");
         if (action == "save" && !WorkflowPathPolicy.IsUnchanged(file))
             return NotStarted(context.Request, ErrorCodes.FileChanged, "The project file changed on disk after planning. Nothing was sent.");
         var titleBefore = NormalizeProjectTitle(_processes.Inspect().WindowTitle);
@@ -289,6 +300,7 @@ public sealed partial class CubaseController
                 return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui", code, message);
             }
             // "Perform Audio Export" runs the export of the open dialog with the settings just read back.
+            var exportStarted = DateTimeOffset.UtcNow;
             var perform = await _driver.SendAsync("command.execute", new JsonObject { ["id"] = context.Plan.Targets["perform_command"]!.GetValue<string>() },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             log.Add(perform.Ok ? "export_started" : "export_start_refused", new JsonObject { ["error"] = perform.Error?.Code });
@@ -297,15 +309,22 @@ public sealed partial class CubaseController
                 if (_ui.IsDialogOpen(dialog)) await _ui.CancelDialogAsync(dialog, cancellationToken).ConfigureAwait(false);
                 return DriverFailure(context.Request, perform);
             }
-            return await ObserveExportAsync(context, file, started, data, log, cancellationToken).ConfigureAwait(false);
+            return await ObserveExportAsync(context, file, exportStarted, data, log, cancellationToken).ConfigureAwait(false);
         }
 
         var promptBaseline = _ui.CaptureDialogBaseline();
         var submit = await _ui.SubmitPathAsync(dialog, file.Path, cancellationToken).ConfigureAwait(false);
         log.Add(submit.Ok ? "path_submitted" : "path_submission_failed", submit.Evidence);
         if (!submit.Ok)
+        {
+            if (_ui.IsDialogOpen(dialog))
+            {
+                var cancelled = await _ui.CancelDialogAsync(dialog, cancellationToken).ConfigureAwait(false);
+                log.Add(cancelled.Ok ? "own_dialog_cancelled" : "own_dialog_left_open", cancelled.Evidence);
+            }
             return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotApplied, data, log, "command+ui",
                 submit.ErrorCode, submit.Message);
+        }
 
         if (action == "save_as")
         {
@@ -315,6 +334,12 @@ public sealed partial class CubaseController
                 var allowed = context.Operation.Arguments["overwrite"]?.GetValue<bool>() == true && file.Exists
                     && WorkflowPathPolicy.IsUnchanged(file);
                 var answered = await _ui.AnswerPromptAsync(prompt, allowed, cancellationToken).ConfigureAwait(false);
+                if (!answered.Ok)
+                {
+                    log.Add("overwrite_prompt_failed", answered.Evidence);
+                    return WorkflowResult(context, ResultStatus.Unverified, ExecutionState.Unknown, data, log, "command+ui",
+                        answered.ErrorCode, answered.Message + " The overwrite prompt could not be answered safely.");
+                }
                 log.Add(allowed ? "overwrite_accepted" : "overwrite_declined", answered.Evidence);
                 if (!allowed)
                 {
@@ -330,9 +355,19 @@ public sealed partial class CubaseController
             }
             var saved = await ObserveFileAsync(file, started, _timings.Project, requireNewer: file.Exists, cancellationToken).ConfigureAwait(false);
             var titleAfter = NormalizeProjectTitle(_processes.Inspect().WindowTitle);
+            var titleMatches = ProjectTitleMatchesFile(titleAfter, file.Path);
+            if (saved.Ok && !titleMatches)
+            {
+                var titleOutcome = await PostconditionVerifier.ObserveAsync(_ =>
+                {
+                    titleAfter = NormalizeProjectTitle(_processes.Inspect().WindowTitle);
+                    titleMatches = ProjectTitleMatchesFile(titleAfter, file.Path);
+                    return Task.FromResult(new Observation(titleMatches, new JsonObject { ["project_title"] = titleAfter }, "process.window_title"));
+                }, new ObservationTimings(TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(100)), cancellationToken).ConfigureAwait(false);
+                _ = titleOutcome;
+            }
             data["file_after"] = saved.Identity?.ToJson();
             data["project_title_after"] = titleAfter;
-            var titleMatches = titleAfter.Contains(Path.GetFileNameWithoutExtension(file.Path), StringComparison.OrdinalIgnoreCase);
             log.Add(saved.Ok && titleMatches ? "saved_file_observed" : "save_as_not_confirmed");
             return saved.Ok && titleMatches
                 ? WorkflowResult(context, ResultStatus.Ok, ExecutionState.Applied, data, log, "command+ui+file_observation")
@@ -346,27 +381,37 @@ public sealed partial class CubaseController
         // default button. Any other question, such as saving unsaved changes, is left for the user.
         string? pendingPrompt = null;
         var activationAnswered = false;
+        var emptyPromptReads = 0;
         var opened = await PostconditionVerifier.ObserveAsync(async token =>
         {
             if (!activationAnswered && pendingPrompt is null
                 && await _ui.WaitForDialogAsync(DialogKinds.CubasePrompt, TimeSpan.Zero, dialogBaseline, token).ConfigureAwait(false) is { } prompt)
             {
-                var text = await _ui.ReadDialogTextAsync(prompt, token).ConfigureAwait(false) ?? string.Empty;
-                if (IsActivationQuestion(text))
+                var rawText = await _ui.ReadDialogTextAsync(prompt, token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(rawText))
+                {
+                    emptyPromptReads++;
+                    if (emptyPromptReads >= 3)
+                    {
+                        pendingPrompt = string.Empty;
+                        log.Add("foreign_prompt_left_open", new JsonObject { ["prompt_text"] = string.Empty, ["reason"] = "unreadable_prompt" });
+                    }
+                }
+                else if (IsActivationQuestion(rawText))
                 {
                     var pressed = await _ui.PressDefaultButtonAsync(prompt, token).ConfigureAwait(false);
                     activationAnswered = pressed.Ok;
-                    log.Add(pressed.Ok ? "activation_confirmed" : "activation_prompt_unanswered", new JsonObject { ["prompt_text"] = text, ["error"] = pressed.ErrorCode });
+                    log.Add(pressed.Ok ? "activation_confirmed" : "activation_prompt_unanswered", new JsonObject { ["prompt_text"] = rawText, ["error"] = pressed.ErrorCode });
                 }
                 else
                 {
-                    pendingPrompt = text;
-                    log.Add("foreign_prompt_left_open", new JsonObject { ["prompt_text"] = text });
+                    pendingPrompt = rawText;
+                    log.Add("foreign_prompt_left_open", new JsonObject { ["prompt_text"] = rawText });
                 }
             }
             var title = NormalizeProjectTitle(_processes.Inspect().WindowTitle);
-            var ok = !string.Equals(title, titleBefore, StringComparison.Ordinal)
-                && title.Contains(Path.GetFileNameWithoutExtension(file.Path), StringComparison.OrdinalIgnoreCase);
+            var ok = (activationAnswered || !string.Equals(title, titleBefore, StringComparison.Ordinal))
+                && ProjectTitleMatchesFile(title, file.Path);
             return new Observation(ok, new JsonObject { ["project_title"] = title }, "process.window_title");
         }, _timings.Project, cancellationToken).ConfigureAwait(false);
         data["observation"] = opened.ToJson(Path.GetFileName(file.Path), "project title changed and names the file");
@@ -390,13 +435,45 @@ public sealed partial class CubaseController
         + "|않|말|취소|비활성|하지\\s*마",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    internal static bool IsActivationQuestion(string text)
+    private static readonly HashSet<string> ActivationDialogButtons = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "activate", "yes", "no", "cancel", "ok", "활성화", "예", "아니요", "취소", "확인"
+    };
+
+    private static bool IsDialogTitleLine(string line) =>
+        line.Equals("Cubase", StringComparison.OrdinalIgnoreCase)
+        || line.Equals("Cubase Pro", StringComparison.OrdinalIgnoreCase)
+        || line.Equals("Cubase Artist", StringComparison.OrdinalIgnoreCase)
+        || line.Equals("Cubase Elements", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsActivationButtonRow(string line)
+    {
+        var tokens = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return tokens.Length > 0 && tokens.All(token => ActivationDialogButtons.Contains(token.Trim('.', '&', '_', '(', ')')));
+    }
+
+    public static bool IsActivationQuestion(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        var normalized = string.Join(" ", text.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-        // An affirmative template must match the whole prompt. Negated/unrelated questions (including OCR
+        var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => string.Join(" ", line.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))
+            .Where(line => line.Length > 0)
+            .ToList();
+        if (lines.Count > 1)
+        {
+            while (lines.Count > 1 && IsDialogTitleLine(lines[0])) lines.RemoveAt(0);
+            while (lines.Count > 1 && IsActivationButtonRow(lines[^1])) lines.RemoveAt(lines.Count - 1);
+        }
+        var normalized = string.Join(" ", lines);
+        // An affirmative template must match the whole prompt body. Negated/unrelated questions (including OCR
         // that dropped a save warning) stay open for the user instead of turning a substring hit into Enter.
         return !PromptNegation.IsMatch(normalized) && ActivationQuestion.IsMatch(normalized);
+    }
+
+    private static FileIdentity SafeCaptureFile(string path)
+    {
+        try { return FileIdentity.Capture(path); }
+        catch (IOException) { return FileIdentity.Capture(path, includeHash: false); }
     }
 
     /// <summary>
@@ -424,12 +501,21 @@ public sealed partial class CubaseController
                 && (!requireNewer || planned.LastWriteUtc is null || written > planned.LastWriteUtc);
             if (current.Exists && current.Bytes > 0 && newer)
             {
-                stableSamples = current.Bytes == stableBytes ? stableSamples + 1 : 0;
-                stableBytes = current.Bytes;
+                try
+                {
+                    using var probe = new FileStream(planned.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    stableSamples = current.Bytes == stableBytes ? stableSamples + 1 : 0;
+                    stableBytes = current.Bytes;
+                }
+                catch (IOException)
+                {
+                    stableSamples = 0;
+                    return Task.FromResult(new Observation(false, current.ToJson(), "file_system", Note: "file is still locked by Cubase"));
+                }
             }
             return Task.FromResult(new Observation(stableSamples >= 2, current.ToJson(), "file_system"));
         }, timings, cancellationToken).ConfigureAwait(false);
-        return new FileObservation(outcome.Verified, last is null ? null : FileIdentity.Capture(planned.Path));
+        return new FileObservation(outcome.Verified, last is null ? null : SafeCaptureFile(planned.Path));
     }
 
     private async Task<BrokerResponse> ObserveExportAsync(ExecutionContext context, FileIdentity file, DateTimeOffset started,
@@ -441,15 +527,19 @@ public sealed partial class CubaseController
         var outcome = await PostconditionVerifier.ObserveAsync(token =>
         {
             var current = FileIdentity.Capture(file.Path, includeHash: false);
-            if (!current.Exists || current.Bytes is null or < 44 || current.LastWriteUtc < started.AddSeconds(-2))
+            var isFresh = current.LastWriteUtc is { } written && written >= started.AddSeconds(-2)
+                && (!file.Exists || file.LastWriteUtc is null || written > file.LastWriteUtc
+                    || current.Bytes != file.Bytes);
+            if (!current.Exists || current.Bytes is null or < 44 || !isFresh)
                 return Task.FromResult(new Observation(false, current.ToJson(), "file_system"));
             try
             {
-                var bytes = File.ReadAllBytes(file.Path);
-                validation = WavFileValidator.Validate(bytes, expected, latency);
-                // A header can already be complete while data is still streaming; require the size to match the header.
-                return Task.FromResult(new Observation(validation.Valid || validation.Error is not ("data_chunk_truncated" or "data_chunk_missing"
-                    or "duration_out_of_tolerance" or "riff_size_mismatch" or "data_not_frame_aligned"),
+                validation = WavFileValidator.ValidateFile(file.Path, expected, latency);
+                // A header can be incomplete or a 44-byte zero/empty placeholder while the exporter is still streaming.
+                var transient = validation.Error is "data_chunk_truncated" or "data_chunk_missing"
+                    or "duration_out_of_tolerance" or "riff_size_mismatch" or "data_not_frame_aligned"
+                    or "empty_data" or "not_riff_wave" or "fmt_chunk_truncated" or "fmt_chunk_missing";
+                return Task.FromResult(new Observation(validation.Valid || !transient,
                     validation.ToJson(), "wav_header"));
             }
             catch (IOException)
@@ -458,7 +548,7 @@ public sealed partial class CubaseController
             }
         }, _timings.Export, cancellationToken).ConfigureAwait(false);
         data["wav"] = validation?.ToJson();
-        data["file_after"] = FileIdentity.Capture(file.Path).ToJson();
+        data["file_after"] = SafeCaptureFile(file.Path).ToJson();
         if (!outcome.Verified)
         {
             log.Add("export_not_completed");
@@ -481,13 +571,14 @@ public sealed partial class CubaseController
     private async Task<BrokerResponse> PluginAssignAsync(ExecutionContext context, CancellationToken cancellationToken)
     {
         var target = context.Plan.Target!;
+        var uid = context.Plan.Targets["plugin"]?["uid"]?.GetValue<string>()
+            ?? context.Operation.Arguments["plugin_uid"]!.GetValue<string>();
         var args = TargetArguments(target);
         args["action"] = "assign";
         args["object_id"] = context.Operation.Arguments["object_id"]!.DeepClone();
-        args["plugin_uid"] = context.Operation.Arguments["plugin_uid"]!.DeepClone();
+        args["plugin_uid"] = uid;
         args["confirm_replace"] = context.Operation.Arguments["confirm_replace"]?.GetValue<bool>() == true;
         args["expected_slot_unique_id"] = context.Plan.Preconditions["slot_unique_id"]?.DeepClone();
-        var uid = context.Operation.Arguments["plugin_uid"]!.GetValue<string>();
         var slotId = ReadLong(context.Operation.Arguments["object_id"]) ?? 0;
         var log = new WorkflowLog();
         if (!context.BeforeDispatch()) return ApprovalRace(context);
@@ -518,13 +609,15 @@ public sealed partial class CubaseController
             }
             observedUid = slot.Uid;
             if (slot.Assignment is not null) assignment = slot.Assignment;
-            matched = observedUid is not null && NormalizePluginUid(observedUid) == NormalizePluginUid(uid);
-            // A host answer that rules the requested plug-in out ends the observation early.
             var slotState = AssignmentState(assignment);
-            var settledWithout = !matched && (slotState == "failed" || (slotState == "completed" && ReadBool(assignment?["accepted"]) == false));
+            var stillPending = deferred && slotState is "queued" or "running";
+            matched = !stillPending && observedUid is not null && NormalizePluginUid(observedUid) == NormalizePluginUid(uid);
+            // A host answer that rules the requested plug-in out ends the observation early.
+            var settledWithout = !stillPending && !matched
+                && (slotState == "failed" || (slotState == "completed" && ReadBool(assignment?["accepted"]) == false));
             return new Observation(matched || settledWithout,
                 new JsonObject { ["slot_plugin_uid"] = observedUid, ["assignment"] = assignment?.DeepClone() },
-                DriverListsPlugins ? "slot_child_unique_name" : "plugin_catalog_provider");
+                DriverHasPluginManager ? "slot_child_unique_name" : "plugin_catalog_provider");
         }, _timings.PluginLoadTimings, cancellationToken).ConfigureAwait(false);
         var verification = outcome.ToJson(uid, "exact plug-in UID");
         verification["verified"] = matched;
@@ -535,12 +628,6 @@ public sealed partial class CubaseController
         {
             log.Add("plugin_uid_verified");
             return WorkflowResult(context, ResultStatus.Ok, ExecutionState.Applied, data, log, "midi_remote_api13+uid_readback");
-        }
-        if (observedUid is not null && AssignmentState(assignment) is not ("queued" or "running"))
-        {
-            log.Add("different_plugin_loaded");
-            return WorkflowResult(context, ResultStatus.Error, ExecutionState.Applied, data, log, "midi_remote_api13+uid_readback",
-                "PLUGIN_MISMATCH", $"The slot holds '{observedUid}', not the requested '{uid}'.");
         }
         if (outcome.ContextChanged)
         {
@@ -562,6 +649,12 @@ public sealed partial class CubaseController
             log.Add("host_rejected");
             return WorkflowResult(context, ResultStatus.Error, ExecutionState.Rejected, data, log, "midi_remote_api13",
                 "PLUGIN_ASSIGN_REJECTED", "The host rejected the plug-in assignment.");
+        }
+        if (observedUid is not null && state is not ("queued" or "running"))
+        {
+            log.Add("different_plugin_loaded");
+            return WorkflowResult(context, ResultStatus.Error, ExecutionState.Applied, data, log, "midi_remote_api13+uid_readback",
+                "PLUGIN_MISMATCH", $"The slot holds '{observedUid}', not the requested '{uid}'.");
         }
         log.Add(accepted ? "host_accepted_uid_unobservable" : "assignment_still_pending");
         return WorkflowResult(context, ResultStatus.Unverified, ExecutionState.Unknown, data, log, "midi_remote_api13",
@@ -601,12 +694,20 @@ public sealed partial class CubaseController
         var beforeIds = plan.BeforeChannelIds.ToHashSet(StringComparer.Ordinal);
 
         var dialogBaseline = _ui.CaptureDialogBaseline();
+        var needsStop = plan.Preconditions["transport_playing"]?.GetValue<bool>() == true
+            || plan.Preconditions["transport_recording"]?.GetValue<bool>() == true;
+        if (_ui.HasOpenFileDialog() || _ui.HasOpenMidiImportFileDialog())
+            return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotStarted, data, log, "ui",
+                "FOREIGN_FILE_DIALOG_OPEN", "A Cubase file dialog is already open; the import was not started and the existing dialog was left untouched.");
+
+        var hostEffectApplied = false;
         if (!context.BeforeDispatch()) return ApprovalRace(context);
-        if (plan.Preconditions["transport_playing"]?.GetValue<bool>() == true || plan.Preconditions["transport_recording"]?.GetValue<bool>() == true)
+        if (needsStop)
         {
             var stop = await _driver.SendAsync("transport.set", new JsonObject { ["action"] = "stop" }, cancellationToken: token).ConfigureAwait(false);
             log.Add(stop.Ok ? "transport_stop_sent" : "transport_stop_failed", new JsonObject { ["error"] = stop.Error?.Code });
             if (!stop.Ok) return DriverFailure(context.Request, stop);
+            hostEffectApplied = true;
             var stopped = await PostconditionVerifier.ObserveAsync(async t =>
             {
                 var state = (await ReadDriverAsync("transport.get", new JsonObject(), t).ConfigureAwait(false))["state"];
@@ -618,14 +719,29 @@ public sealed partial class CubaseController
         }
 
         var recovered = await _ui.DismissProjectFolderDialogAsync(dialogBaseline, token).ConfigureAwait(false);
-        if (recovered is not null) log.Add("stale_project_folder_dialog_closed", recovered);
+        if (recovered is not null)
+        {
+            hostEffectApplied = true;
+            log.Add("stale_project_folder_dialog_closed", recovered);
+        }
         // A dialog that already existed at baseline belongs to the user. Never reuse it: a new import must
         // be driven only through its own command and a dialog that was not in the baseline.
         if (_ui.HasOpenFileDialog() || _ui.HasOpenMidiImportFileDialog())
-            return WorkflowResult(context, ResultStatus.Error, ExecutionState.NotStarted, data, log, "ui",
+            return WorkflowResult(context, ResultStatus.Error,
+                hostEffectApplied ? ExecutionState.PartiallyApplied : ExecutionState.NotStarted, data, log, "ui",
                 "FOREIGN_FILE_DIALOG_OPEN", "A Cubase file dialog is already open; the import was not started and the existing dialog was left untouched.");
         var command = await DispatchCommandOnceAsync(context, new JsonObject { ["id"] = plan.Command!.Id }, log, token).ConfigureAwait(false);
-        if (!command.Ok) return DriverFailure(context.Request, command);
+        if (!command.Ok)
+        {
+            if (hostEffectApplied && command.Error?.Code != ErrorCodes.OutcomeUnknown)
+            {
+                var status = command.Error?.Code == ErrorCodes.DriverOffline ? ResultStatus.Offline : ResultStatus.Error;
+                return WorkflowResult(context, status, ExecutionState.PartiallyApplied, data, log, "midi_remote",
+                    command.Error?.Code ?? "DRIVER_ERROR",
+                    command.Error?.Message ?? "The MIDI import command failed after transport stop.");
+            }
+            return DriverFailure(context.Request, command);
+        }
         var stage = (await _ui.WaitForMidiImportStageAsync((int)_timings.DialogStage.TotalMilliseconds, dialogBaseline, token).ConfigureAwait(false))["stage"]?.GetValue<string>();
         log.Add("stage_" + stage);
         var menuFallbacks = 0;
@@ -684,13 +800,18 @@ public sealed partial class CubaseController
             return new Observation(all, new JsonObject { ["new_channels"] = newChannels.DeepClone() }, "driver.track.list");
         }, _timings.TrackAndPlugin with { Deadline = Min(_timings.TrackAndPlugin.Deadline, _timings.MidiImportTotal - budgetClock.Elapsed - TimeSpan.FromMilliseconds(250)) },
             token).ConfigureAwait(false);
+        var claimedChannelIds = new HashSet<string>(StringComparer.Ordinal);
         var mapping = new JsonArray(expectation.Tracks.Select(track =>
         {
-            var created = newChannels.FirstOrDefault(node => node?["title"]?.GetValue<string>() == track.ImportedName);
+            var created = newChannels.FirstOrDefault(node =>
+                node?["title"]?.GetValue<string>() == track.ImportedName
+                && node?["unique_id"]?.GetValue<string>() is { Length: > 0 } uid
+                && !claimedChannelIds.Contains(uid));
             var entry = new JsonObject { ["source_index"] = track.SourceIndex, ["original_name"] = track.OriginalName, ["created_name"] = track.ImportedName };
             if (created is not null)
             {
                 var identity = ChannelIdentity(created);
+                if (!string.IsNullOrEmpty(identity.UniqueId)) claimedChannelIds.Add(identity.UniqueId);
                 entry["created"] = identity.ToJson();
                 entry["target_handle"] = _targets.Issue(context.Session, CurrentEpochs(), identity).Handle;
             }

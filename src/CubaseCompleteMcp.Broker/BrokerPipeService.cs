@@ -1,5 +1,6 @@
 using System.IO;
 using System.IO.Pipes;
+using System.Text.Json;
 using CubaseCompleteMcp.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -81,12 +82,32 @@ public sealed class BrokerPipeService(
                             "INTERNAL_ERROR", "The Cubase broker could not complete the request.");
                     }
 
-                    await PipeProtocol.WriteAsync(pipe, response, stoppingToken).ConfigureAwait(false);
+                    try
+                    {
+                        await PipeProtocol.WriteAsync(pipe, response, stoppingToken).ConfigureAwait(false);
+                    }
+                    catch (InvalidDataException error)
+                    {
+                        logger.LogWarning(error, "Broker response for {Operation} exceeded pipe framing limits.", request.Operation);
+                        var preservedState = response.ExecutionState ?? ExecutionState.Unknown;
+                        var status = preservedState == ExecutionState.Unknown ? ResultStatus.Unverified : ResultStatus.Error;
+                        var overflow = BrokerResponse.Failure(request.Id, status, "RESPONSE_TOO_LARGE",
+                            $"The broker response for '{request.Operation}' exceeded the {PipeProtocol.MaximumMessageBytes} byte pipe limit (execution_state={preservedState}, original_status={response.Status}).",
+                            executionState: preservedState) with
+                        {
+                            OperationId = response.OperationId ?? request.OperationId
+                        };
+                        await PipeProtocol.WriteAsync(pipe, overflow, stoppingToken).ConfigureAwait(false);
+                    }
                 }
             }
             catch (Exception error) when (error is IOException or EndOfStreamException or OperationCanceledException)
             {
                 logger.LogDebug(error, "Cubase broker client disconnected.");
+            }
+            catch (Exception error) when (error is InvalidDataException or JsonException)
+            {
+                logger.LogWarning(error, "Rejected malformed or oversized broker pipe frame.");
             }
             finally
             {

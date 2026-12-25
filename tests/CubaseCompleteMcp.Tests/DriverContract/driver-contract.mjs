@@ -612,6 +612,54 @@ scenario('VER-06 unknown time format names the recovery', {}, function (host) {
   check('nothing was sent', host.calls.setTime.length === 0, host.calls.setTime);
 });
 
+scenario('audit regressions: deactivated driver, slot scope/TOCTOU, selected process_value, budget deadline', { api13: true, channelCount: 4, channelParams: 80, slowParameterMs: 2 }, function (host) {
+  const guard = selectedGuard(host);
+  // Selected-track mixer.set accepts process_value just like value, including when value is explicit null.
+  const selVol = ok(host, 'selected volume via process_value', 'mixer.set', { expected_selected: guard, parameter: 'volume', process_value: 0.42 });
+  check('selected process_value updates surface binding', selVol && selVol.desired === 0.42, selVol);
+  const selVolNull = ok(host, 'selected volume via null value + process_value', 'mixer.set', { expected_selected: guard, parameter: 'volume', value: null, process_value: 0.65 });
+  check('selected null value falls back to process_value', selVolNull && selVolNull.desired === 0.65, selVolNull);
+
+  // Strict numeric checks reject JS coercion (Number("")===0, Number(false)===0, negative slot ids).
+  refused(host, 'inspect_slot with null object_id', 'plugin.get', { action: 'inspect_slot', expected_selected: guard, object_id: null }, 'INVALID_ARGUMENT');
+  refused(host, 'inspect_slot outside target scope', 'plugin.get', { action: 'inspect_slot', expected_selected: guard, object_id: 2010 }, 'TARGET_SCOPE_MISMATCH');
+  refused(host, 'direct.set rejects string object_id', 'direct.set', { expected_selected: guard, object_id: '', parameter_tag: 0, process_value: 0.5 }, 'INVALID_ARGUMENT');
+  refused(host, 'direct.set rejects boolean parameter_tag', 'direct.set', { expected_selected: guard, object_id: 100, parameter_tag: false, process_value: 0.5 }, 'INVALID_ARGUMENT');
+  refused(host, 'mixer.set rejects string parameter_tag', 'mixer.set', { target: channelTarget(host, 0), parameter_tag: '', process_value: 0.5 }, 'INVALID_ARGUMENT');
+  refused(host, 'plugin.catalog rejects negative object_id', 'plugin.get', { action: 'catalog', expected_selected: guard, object_id: -1 }, 'INVALID_ARGUMENT');
+
+  // Deferred assignment re-checks selection before running on mOnIdle, and does not collide across selected tracks.
+  ok(host, 'queue deferred assignment on track 0', 'plugin.set', { action: 'assign', expected_selected: guard, object_id: 111, plugin_uid: '946051208E29496E804F64A825C8A047' });
+  host.state.selected = host.slots[1].current;
+  const guard1 = selectedGuard(host);
+  const track1Slot = ok(host, 'inspect slot 111 on track 1 does not inherit track 0 assignment', 'plugin.get', { action: 'inspect_slot', expected_selected: guard1, object_id: 111 });
+  check('selected_track assignment tracking is isolated per channel', track1Slot && track1Slot.assignment === null, track1Slot);
+  const beforeCalls = host.calls.slotAssignments.length;
+  host.state.selected = host.slots[2].current; // user switched track before mOnIdle!
+  idle(host);
+  check('queued assignment does not run when selection changed before idle', host.calls.slotAssignments.length === beforeCalls, host.calls.slotAssignments);
+  host.state.selected = host.slots[0].current; // switch back to inspect assignment status
+  const afterMismatch = ok(host, 'inspect slot after selection mismatch', 'plugin.get', { action: 'inspect_slot', expected_selected: guard, object_id: 111 });
+  check('failed assignment records TARGET_CHANGED', afterMismatch && afterMismatch.assignment && afterMismatch.assignment.state === 'failed'
+    && afterMismatch.assignment.error_code === 'TARGET_CHANGED', afterMismatch && afterMismatch.assignment);
+
+  // Time budget still halts directObject even when max_total_parameters caps the node.
+  const started = Date.now();
+  const capped = ok(host, 'capped snapshot respects time budget', 'direct.get', { target: channelTarget(host, 0), max_total_parameters: 60, time_budget_ms: 25 });
+  check('parameter cap does not disable deadline', capped && capped.truncation && capped.truncation.budget_exhausted === 'time' && Date.now() - started < 400, capped && capped.truncation);
+
+  // Deactivated driver refuses BOTH system.hello (with echoed client_nonce) and normal requests with DRIVER_OFFLINE.
+  const activeSession = host.session;
+  host.context.page.mOnDeactivate(host.device, host.mapping);
+  const offlineHello = sendRaw(host, 'system.hello', { client_nonce: 'n-off' }, 0, 999);
+  check('deactivated driver refuses system.hello with DRIVER_OFFLINE and client_nonce', offlineHello.terminal && offlineHello.terminal.kind === 5
+    && offlineHello.terminal.data.error && offlineHello.terminal.data.error.code === 'DRIVER_OFFLINE'
+    && offlineHello.terminal.data.error.details && offlineHello.terminal.data.error.details.client_nonce === 'n-off', offlineHello.terminal);
+  const offlineCmd = sendRaw(host, 'transport.get', {}, activeSession, 1000);
+  check('deactivated driver refuses commands with DRIVER_OFFLINE rather than STALE_SESSION', offlineCmd.terminal && offlineCmd.terminal.kind === 5
+    && offlineCmd.terminal.data.error && offlineCmd.terminal.data.error.code === 'DRIVER_OFFLINE', offlineCmd.terminal);
+});
+
 group('host object lifetime');
 check('no scenario created a host object after script load', runtimeCreations === 0, runtimeCreations);
 check('no scenario called HostObject getUniqueIDString/getRuntimeID', hostIdGetterCalls === 0, hostIdGetterCalls);

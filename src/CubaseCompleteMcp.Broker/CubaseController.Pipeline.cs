@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -83,7 +85,8 @@ public sealed partial class CubaseController
             return BrokerResponse.Failure(request.Id, ResultStatus.Error, ErrorCodes.Cancelled, "The operation was cancelled before dispatch.");
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException
-            or IOException or InvalidDataException or JsonException or FormatException)
+            or IOException or InvalidDataException or JsonException or FormatException
+            or Win32Exception or UnauthorizedAccessException or TimeoutException or COMException)
         {
             return BrokerResponse.Failure(request.Id, ResultStatus.Error, "OPERATION_FAILED", error.Message);
         }
@@ -172,12 +175,12 @@ public sealed partial class CubaseController
             var outerHash = outerPlan.Hash(operation);
             if (proposal is null)
             {
-                var begin = _journal.Begin(session, operationId, outerHash, operation.Key, outerPlan.TargetsJson(),
-                    outerPlan.Risk == RiskLevel.Confirm, requestHash);
-                var early = JournalShortCircuit(request, begin);
-                if (early is not null) return early;
                 if (outerPlan.Risk == RiskLevel.Confirm)
                 {
+                    var begin = _journal.Begin(session, operationId, outerHash, operation.Key, outerPlan.TargetsJson(),
+                        true, requestHash);
+                    var early = JournalShortCircuit(request, begin);
+                    if (early is not null) return early;
                     var prepared = _confirmations.Prepare(session, operation.Key, operation.Arguments, outerPlan.Impact,
                         operationId, outerHash, outerPlan.ToJson(operation));
                     return new BrokerResponse(request.Id, ResultStatus.RequiresConfirmation,
@@ -258,8 +261,8 @@ public sealed partial class CubaseController
                     ? BrokerResponse.OutcomeUnknown(request.Id, error.Message)
                     : BrokerResponse.Failure(request.Id, ResultStatus.Error, error.Code, error.Message);
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or InvalidOperationException
-                or InvalidDataException or JsonException or ArgumentException or FormatException or TimeoutException)
+            catch (Exception error) when (error is not OutOfMemoryException
+                && !(batchChild is not null && !context.Dispatched && error is OperationCanceledException))
             {
                 response = context.Dispatched
                     ? BrokerResponse.OutcomeUnknown(request.Id, $"The change was dispatched but its workflow failed before its result was known: {error.Message} ({Origin(error)})")

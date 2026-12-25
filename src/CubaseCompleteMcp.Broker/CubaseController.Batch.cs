@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -111,12 +112,12 @@ public sealed partial class CubaseController
         var outerHash = CanonicalJson.Hash("batch-plan", outer.Json);
         if (proposal is null)
         {
-            var begin = _journal.Begin(session, operationId, outerHash, "batch.run", outer.Json,
-                outer.Risk == RiskLevel.Confirm, requestHash);
-            var early = JournalShortCircuit(request, begin);
-            if (early is not null) return early;
             if (outer.Risk == RiskLevel.Confirm)
             {
+                var begin = _journal.Begin(session, operationId, outerHash, "batch.run", outer.Json,
+                    true, requestHash);
+                var early = JournalShortCircuit(request, begin);
+                if (early is not null) return early;
                 var prepared = _confirmations.Prepare(session, "batch.run", canonicalArguments,
                     $"Run a batch of {batch.Children.Count} operations including confirm-required changes. No operation runs until this whole plan is confirmed.",
                     operationId, outerHash, outer.Json);
@@ -168,13 +169,18 @@ public sealed partial class CubaseController
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(batch.TimeoutMs);
+            var deadline = TimeSpan.FromMilliseconds(batch.TimeoutMs);
+            var elapsed = Stopwatch.StartNew();
+            bool TimedOut() => !cancellationToken.IsCancellationRequested
+                && (timeout.IsCancellationRequested || elapsed.Elapsed >= deadline);
             var results = new List<BatchChildResult>();
             var byId = new Dictionary<string, BatchChildResult>(StringComparer.Ordinal);
             var responses = new JsonArray();
             string? stopReason = null;
             foreach (var child in batch.Children)
             {
-                if (timeout.IsCancellationRequested) { stopReason = "timeout"; break; }
+                if (cancellationToken.IsCancellationRequested) { stopReason = "cancelled"; break; }
+                if (TimedOut()) { stopReason = "timeout"; break; }
                 if (!BatchOutcomeReducer.CanRun(child, byId))
                 {
                     var skipped = new BatchChildResult(child.Id, child.Index, ResultStatus.Error, ExecutionState.NotStarted,
@@ -211,7 +217,29 @@ public sealed partial class CubaseController
                 var hostDispatched = false;
                 if (child.Operation.IsHostMutation)
                 {
-                    response = await HostMutationAsync(childRequest, child.Operation, session, childContext, timeout.Token).ConfigureAwait(false);
+                    try
+                    {
+                        response = await HostMutationAsync(childRequest, child.Operation, session, childContext, timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!childContext.Dispatched)
+                    {
+                        responses.RemoveAt(responseIndex);
+                        if (journalDispatching) entry = _journal.UpdateChildren(entry, responses);
+                        stopReason = cancellationToken.IsCancellationRequested ? "cancelled" : "timeout";
+                        break;
+                    }
+                    catch (PlanException error) when (!childContext.Dispatched)
+                    {
+                        response = NotStarted(childRequest, error.Code, error.Message);
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        response = childContext.Dispatched
+                            ? BrokerResponse.OutcomeUnknown(childRequest.Id,
+                                $"The child operation failed after dispatch: {error.Message} ({Origin(error)})") with { OperationId = childOperationId }
+                            : BrokerResponse.Failure(childRequest.Id, ResultStatus.Error, "OPERATION_FAILED", error.Message)
+                                with { OperationId = childOperationId };
+                    }
                     hostDispatched = childContext.Dispatched;
                 }
                 else if (child.Operation.Scope == OperationScope.Document)
@@ -246,7 +274,24 @@ public sealed partial class CubaseController
                 }
                 else
                 {
-                    response = await ReadAsync(childRequest, child.Operation, session, timeout.Token).ConfigureAwait(false);
+                    try
+                    {
+                        response = await ReadAsync(childRequest, child.Operation, session, timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        stopReason = cancellationToken.IsCancellationRequested ? "cancelled" : "timeout";
+                        break;
+                    }
+                    catch (PlanException error)
+                    {
+                        response = NotStarted(childRequest, error.Code, error.Message);
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        response = BrokerResponse.Failure(childRequest.Id, ResultStatus.Error, "OPERATION_FAILED", error.Message)
+                            with { OperationId = childOperationId };
+                    }
                 }
                 var result = new BatchChildResult(child.Id, child.Index, response.Status,
                     response.ExecutionState ?? ExecutionState.Unknown, response.Error?.Code, hostDispatched,
@@ -267,8 +312,8 @@ public sealed partial class CubaseController
                 var (next, reason) = BatchOutcomeReducer.AfterChild(result, batch.ContinueOnUnverified);
                 if (next == BatchOutcomeReducer.Next.Stop) { stopReason = reason; break; }
             }
-            if (stopReason is null && timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested
-                && results.Count < batch.Children.Count) stopReason = "timeout";
+            if (stopReason is null && TimedOut() && results.Count < batch.Children.Count) stopReason = "timeout";
+            if (stopReason is null && cancellationToken.IsCancellationRequested && results.Count < batch.Children.Count) stopReason = "cancelled";
 
             var summary = BatchOutcomeReducer.Summarize(batch.Children.Count, results, stopReason ?? "completed");
             var executionState = BatchOutcomeReducer.AggregateExecutionState(results, summary.Outcome);
@@ -304,8 +349,12 @@ public sealed partial class CubaseController
                 warnings.Add("The batch stopped at a failed child. Completed children are recorded and are never re-run by re-submitting this operation_id; no automatic Undo was performed.");
             if (summary.StopReason == "timeout")
                 warnings.Add($"The batch reached its {batch.TimeoutMs} ms limit; remaining children were not started.");
+            if (summary.StopReason == "cancelled")
+                warnings.Add("The batch was cancelled; remaining children were not started.");
             var failure = summary.Status is ResultStatus.Error or ResultStatus.Offline or ResultStatus.Unsupported
-                ? new BrokerError(results.LastOrDefault(result => result.ErrorCode is not null)?.ErrorCode ?? "BATCH_FAILED",
+                ? new BrokerError(summary.StopReason == "cancelled"
+                    ? ErrorCodes.Cancelled
+                    : results.LastOrDefault(result => result.ErrorCode is not null)?.ErrorCode ?? "BATCH_FAILED",
                     $"Batch outcome: {summary.Outcome}; stop reason: {summary.StopReason}.")
                 : summary.Status == ResultStatus.Unverified && summary.Outcome == "outcome_unknown"
                     ? new BrokerError(ErrorCodes.OutcomeUnknown, "A batch child's outcome is unknown.")

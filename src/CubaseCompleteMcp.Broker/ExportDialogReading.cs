@@ -51,14 +51,30 @@ public static class ExportDialogReading
             .Select(item => new Line(item.Text!, item.First!["x"]!.GetValue<double>(), item.First["y"]!.GetValue<double>()))
             .ToList();
 
-    /// <summary>The recognized value on the row of the first label whose normalized text contains <paramref name="labelKey"/>.</summary>
-    private static string? ValueFor(IReadOnlyList<Line> lines, string labelKey)
+    /// <summary>
+    /// The recognized value on the row of the matching label. Labels must match strictly (allowing OCR prefix confusion
+    /// on "Bit Depth" such as "8it Depth") AND have a value to their right on the same row, so file paths, preview names,
+    /// or channel titles containing words like "path", "preview", or "depth" never hijack label lookup.
+    /// </summary>
+    private static string? ValueFor(IReadOnlyList<Line> lines, string labelKey, bool allowShortPrefix = false)
     {
         var key = NormalizeLabel(labelKey);
-        var label = lines.FirstOrDefault(line => NormalizeLabel(line.Text).Contains(key, StringComparison.Ordinal));
-        if (label is null) return null;
-        return lines.Where(line => !ReferenceEquals(line, label) && Math.Abs(line.Y - label.Y) <= RowTolerance && line.X >= label.X + MinimumValueOffset)
-            .OrderBy(line => line.X).FirstOrDefault()?.Text;
+        foreach (var candidate in lines)
+        {
+            var normalized = NormalizeLabel(candidate.Text);
+            var labelMatches = string.Equals(normalized, key, StringComparison.Ordinal)
+                || (allowShortPrefix && normalized.EndsWith(key, StringComparison.Ordinal)
+                    && normalized.Length <= key.Length + 4);
+            if (!labelMatches) continue;
+            var value = lines
+                .Where(line => !ReferenceEquals(line, candidate)
+                    && Math.Abs(line.Y - candidate.Y) <= RowTolerance
+                    && line.X >= candidate.X + MinimumValueOffset)
+                .OrderBy(line => line.X)
+                .FirstOrDefault()?.Text;
+            if (value is not null) return value;
+        }
+        return null;
     }
 
     public static Result Verify(JsonArray ocr, string directory, string fileName) => Verify(new List<JsonArray> { ocr }, directory, fileName);
@@ -76,13 +92,14 @@ public static class ExportDialogReading
         var differing = new List<string>();
         var unread = new List<string>();
         var conflicting = new List<string>();
-        void Expect(string field, string labelKey, Func<string, bool> matches, string expected)
+        void Expect(string field, string labelKey, Func<string, bool> matches, string expected, bool allowShortPrefix = false)
         {
-            var reads = passLines.Select(lines => ValueFor(lines, labelKey)).ToList();
+            var reads = passLines.Select(lines => ValueFor(lines, labelKey, allowShortPrefix)).ToList();
             var present = reads.Where(read => read is not null).Select(read => read!).ToList();
             var matching = present.Where(matches).ToList();
             var unmatched = present.Where(value => !matches(value)).ToList();
-            var conflict = matching.Count > 0 && unmatched.Count > 0;
+            var conflict = (matching.Count > 0 && unmatched.Count > 0)
+                || (unmatched.Count > 0 && present.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1);
             var matched = matching.Count > 0 && unmatched.Count == 0;
             var value = matched ? matching[0] : present.FirstOrDefault();
             evidence[field] = new JsonObject
@@ -114,7 +131,7 @@ public static class ExportDialogReading
         Expect("file_type", "File Type", value => SameText(value, "Wave"), "Wave");
         Expect("sample_rate", "Sample Rate",
             value => SameText(value, "48.0 kHz") || SameText(value, "48 kHz"), "48.0 kHz");
-        Expect("bit_depth", "Depth", value => SameText(value, "24 bit"), "24 bit");
+        Expect("bit_depth", "Depth", value => SameText(value, "24 bit"), "24 bit", allowShortPrefix: true);
         Expect("preview", "Preview", value => SameText(value, fileName + ".wav"), fileName + ".wav");
         Expect("path", "Path", value => SameDirectory(value, directory), directory);
         evidence["ocr_line_count"] = passLines.Sum(lines => lines.Count);
@@ -138,6 +155,13 @@ public static class ExportDialogReading
     /// <summary>Windows lexical path comparison only; no OCR folding or whitespace removal is applied.</summary>
     private static bool SameDirectory(string actual, string expected)
     {
+        if (string.IsNullOrWhiteSpace(actual) || LooksTruncated(actual)) return false;
+        if (!string.Equals(actual, actual.Trim(), StringComparison.Ordinal)) return false;
+        if (!Path.IsPathFullyQualified(actual)) return false;
+        // Win32 GetFullPathNameW silently strips trailing dots (including "...") and collapses ".." segments;
+        // reject them before Path.GetFullPath so an ellipsized OCR path can never match an un-truncated prefix.
+        if (actual.Split(['\\', '/']).Any(segment => segment is "." or ".." || segment.EndsWith('.')))
+            return false;
         try
         {
             var left = Path.TrimEndingDirectorySeparator(Path.GetFullPath(actual));

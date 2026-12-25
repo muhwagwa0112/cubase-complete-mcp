@@ -4,15 +4,21 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using CubaseCompleteMcp.Core;
 
-var paths = CubasePaths.Discover(FindRepositoryRoot());
-if (Environment.GetEnvironmentVariable("CUBASE_COMPLETE_MCP_LOCAL_STATE") is { Length: > 0 } stateOverride)
-{
-    var state = Path.GetFullPath(stateOverride);
-    paths = paths with { LocalStateRoot = state, BackupsRoot = Path.Combine(state, "backups") };
-}
 var command = args.FirstOrDefault()?.ToLowerInvariant() ?? "help";
+CubasePaths paths = null!;
 try
 {
+    if (command is "help" or "--help" or "-h")
+    {
+        Console.WriteLine("Cubase Complete MCP CLI\n\n  generate [directory] [--catalog <Key Commands.xml>] [--source-sha <sha>]\n  release-manifest <payload-dir> --release-id <id> --candidate-sha <sha> --source-dirty <true|false> --dotnet-sdk <v> --node-version <v> --catalog <xml>\n  validate-release <release-dir> [--manifest-sha256 <hash>] [--allow-dirty]\n  backup [label]\n  restore <backup-directory> --confirm\n  setup [--deactivate-legacy]\n  doctor [--release <release-dir>]\n  cleanup-sessions --older-than-days <N> [--confirmation-id <ID>]\n  register-codex --release <release-dir> [--manifest-sha256 <hash>] [--validate-only] | --debug-server <dll>\n  unregister-codex");
+        return;
+    }
+    paths = CubasePaths.Discover(FindRepositoryRoot());
+    if (Environment.GetEnvironmentVariable("CUBASE_COMPLETE_MCP_LOCAL_STATE") is { Length: > 0 } stateOverride)
+    {
+        var state = Path.GetFullPath(stateOverride);
+        paths = paths with { LocalStateRoot = state, BackupsRoot = Path.Combine(state, "backups") };
+    }
     switch (command)
     {
         case "generate":
@@ -51,17 +57,12 @@ try
         case "unregister-codex":
             Print(RegisterCodex(true, args));
             break;
-        case "help":
-        case "--help":
-        case "-h":
-            Console.WriteLine("Cubase Complete MCP CLI\n\n  generate [directory] [--catalog <Key Commands.xml>] [--source-sha <sha>]\n  release-manifest <payload-dir> --release-id <id> --candidate-sha <sha> --source-dirty <true|false> --dotnet-sdk <v> --node-version <v> --catalog <xml>\n  validate-release <release-dir> [--manifest-sha256 <hash>] [--allow-dirty]\n  backup [label]\n  restore <backup-directory> --confirm\n  setup [--deactivate-legacy]\n  doctor [--release <release-dir>]\n  cleanup-sessions --older-than-days <N> [--confirmation-id <ID>]\n  register-codex --release <release-dir> [--manifest-sha256 <hash>] [--validate-only] | --debug-server <dll>\n  unregister-codex");
-            break;
         default:
             throw new ArgumentException($"Unknown command '{command}'. Run with --help.");
     }
 }
 catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException
-    or ArgumentException or JsonException)
+    or ArgumentException or JsonException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
 {
     Console.Error.WriteLine(JsonSerializer.Serialize(new { status = "error", message = error.Message }, JsonOptions()));
     Environment.ExitCode = 1;
@@ -108,10 +109,10 @@ object Setup(string[] input)
     var backup = new BackupService(paths).Create("pre-setup");
     var staging = Path.Combine(paths.LocalStateRoot, "staging", DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss"));
     var generated = Generate(staging);
+    string? receipt = null;
     try
     {
         new BackupService(paths).InstallActiveDriver(staging);
-        var receipt = WriteInstallationReceipt(generated, backup.Root);
         string? disabledLegacy = null;
         if (input.Contains("--deactivate-legacy", StringComparer.OrdinalIgnoreCase))
         {
@@ -119,18 +120,53 @@ object Setup(string[] input)
             if (Directory.Exists(legacy))
             {
                 disabledLegacy = Path.Combine(paths.LocalStateRoot, "disabled", $"FIGStudio-{DateTimeOffset.Now:yyyyMMdd-HHmmss}");
-                Directory.CreateDirectory(Path.GetDirectoryName(disabledLegacy)!);
-                Directory.Move(legacy, disabledLegacy);
+                MoveDirectoryAcrossVolumes(legacy, disabledLegacy);
             }
         }
+        receipt = WriteInstallationReceipt(generated, backup.Root);
         return new { installed = paths.ActiveDriverDirectory, backup, generated, installation_receipt = receipt, disabled_legacy = disabledLegacy,
             next_step = "Restart Cubase so MIDI Remote loads the new driver, then run doctor to compare the loaded driver build ID with this receipt." };
     }
     catch
     {
+        if (receipt is not null && File.Exists(receipt))
+        {
+            try { File.Delete(receipt); } catch (IOException) { }
+        }
         new BackupService(paths).Restore(backup.Root, true);
         throw;
     }
+}
+
+static void MoveDirectoryAcrossVolumes(string source, string destination)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+    var sourceRoot = Path.GetPathRoot(Path.GetFullPath(source));
+    var destinationRoot = Path.GetPathRoot(Path.GetFullPath(destination));
+    if (string.Equals(sourceRoot, destinationRoot, StringComparison.OrdinalIgnoreCase))
+    {
+        try
+        {
+            Directory.Move(source, destination);
+            return;
+        }
+        catch (IOException error) when (error.HResult == unchecked((int)0x80070011)) // ERROR_NOT_SAME_DEVICE (e.g. NTFS mount point)
+        {
+        }
+    }
+    try
+    {
+        BackupService.CopyDirectory(source, destination, overwrite: false);
+    }
+    catch
+    {
+        if (Directory.Exists(destination))
+        {
+            try { Directory.Delete(destination, true); } catch (IOException) { }
+        }
+        throw;
+    }
+    Directory.Delete(source, true);
 }
 
 string WriteInstallationReceipt(DriverGenerationResult generated, string backupRoot)
@@ -165,10 +201,20 @@ async Task<object> DoctorAsync()
     {
         brokerError = error.Message;
     }
-    var process = CubaseInstallationResolver.FindLatestRunningProcess();
+    var versionOverride = Environment.GetEnvironmentVariable(CubaseInstallationResolver.VersionEnvironmentVariable);
+    var process = CubaseInstallationResolver.FindLatestRunningProcess(versionOverride);
     using (process)
     {
-        var catalog = File.Exists(paths.KeyCommandsFile) ? KeyCommandCatalog.Load(paths.KeyCommandsFile) : null;
+        KeyCommandCatalog? catalog = null;
+        string? keyCommandsError = null;
+        if (File.Exists(paths.KeyCommandsFile))
+        {
+            try { catalog = KeyCommandCatalog.Load(paths.KeyCommandsFile); }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                keyCommandsError = error.Message;
+            }
+        }
         ValidatedRelease? release = null;
         string? releaseError = null;
         var releaseOption = OptionValue(args, "--release");
@@ -191,9 +237,10 @@ async Task<object> DoctorAsync()
         {
             product = CubaseConstants.ProductName,
             cubase_running = process is not null,
-            cubase_version = process?.MainModule?.FileVersionInfo.ProductVersion,
+            cubase_version = process is null ? null : CubaseInstallationResolver.TryReadProcessVersion(process),
             key_commands = catalog?.Commands.Count ?? 0,
             key_command_categories = catalog?.CategoryCount ?? 0,
+            key_commands_error = keyCommandsError,
             active_driver = Directory.Exists(paths.ActiveDriverDirectory),
             active_driver_sha256 = activeDriverHash,
             driver_comparison_basis = "installation_receipt",
@@ -207,8 +254,7 @@ async Task<object> DoctorAsync()
             selected_release_server = release?.ServerPath,
             release_error = releaseError,
             codex_registered_server = registeredCommand,
-            codex_registration_matches_release = release is not null && registeredCommand is not null
-                && Path.GetFullPath(registeredCommand).Equals(Path.GetFullPath(release.ServerPath), StringComparison.OrdinalIgnoreCase),
+            codex_registration_matches_release = release is not null && PathsEqualSafe(registeredCommand, release.ServerPath),
             selected_release_manifest_sha256 = release?.ManifestSha256,
             requesting_client_release_id = clientIdentity.ReleaseId,
             active_broker_release_id = brokerStatus?.Data?["broker_release_id"]?.GetValue<string>(),
@@ -399,7 +445,7 @@ Exception RestoreCodexAfterFailure((string Path, byte[]? Bytes) snapshot, Except
 }
 
 static bool CodexReportedFailure((int ExitCode, string Output, string Error) result) =>
-    result.ExitCode != 0 || !string.IsNullOrWhiteSpace(result.Error);
+    result.ExitCode != 0;
 
 static string DescribeCodexResult((int ExitCode, string Output, string Error) result)
 {
@@ -431,15 +477,123 @@ string? GetRegisteredCodexCommand()
 {
     var codex = FindExecutable("codex.cmd") ?? FindExecutable("codex.exe");
     if (codex is null) return null;
+    var jsonResult = RunCodex(codex, ["mcp", "get", "--json", CubaseConstants.ServerName], allowFailure: true);
+    if (jsonResult.ExitCode == 0 && !string.IsNullOrWhiteSpace(jsonResult.Output))
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonResult.Output);
+            var root = doc.RootElement;
+            var transport = root.TryGetProperty("transport", out var t) && t.ValueKind == JsonValueKind.Object ? t : root;
+            if (transport.TryGetProperty("command", out var cmdProp) && cmdProp.ValueKind == JsonValueKind.String)
+            {
+                var cmd = cmdProp.GetString()?.Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(cmd))
+                {
+                    var name = Path.GetFileName(cmd);
+                    if ((name.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+                         || name.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+                        && transport.TryGetProperty("args", out var argsProp) && argsProp.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var arg in argsProp.EnumerateArray())
+                        {
+                            if (arg.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(arg.GetString()))
+                                return arg.GetString()!.Trim();
+                        }
+                    }
+                    return cmd;
+                }
+            }
+        }
+        catch (JsonException) { }
+    }
     var result = RunCodex(codex, ["mcp", "get", CubaseConstants.ServerName], allowFailure: true);
     if (result.ExitCode != 0) return null;
-    return result.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-        .Select(line => line.Trim()).FirstOrDefault(line => line.StartsWith("command:", StringComparison.OrdinalIgnoreCase))
-        ?["command:".Length..].Trim();
+    var lines = result.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+        .Select(line => line.Trim())
+        .ToArray();
+    var commandLine = lines.FirstOrDefault(line => line.StartsWith("command:", StringComparison.OrdinalIgnoreCase))
+        ?["command:".Length..].Trim().Trim('"');
+    if (string.IsNullOrWhiteSpace(commandLine)) return null;
+    var fileName = Path.GetFileName(commandLine);
+    if (fileName.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+    {
+        var argsLine = lines.FirstOrDefault(line => line.StartsWith("args:", StringComparison.OrdinalIgnoreCase))
+            ?["args:".Length..].Trim();
+        var dll = ExtractServerArg(argsLine);
+        if (!string.IsNullOrWhiteSpace(dll)) return dll;
+    }
+    return commandLine;
 }
 
-static string? HashFile(string path) => File.Exists(path)
-    ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant() : null;
+static string? ExtractServerArg(string? argsLine)
+{
+    if (string.IsNullOrWhiteSpace(argsLine)) return null;
+    var trimmed = argsLine.Trim();
+    if (trimmed == "-") return null;
+    if (trimmed.StartsWith('[') && trimmed.EndsWith(']'))
+    {
+        try
+        {
+            var items = JsonSerializer.Deserialize<string[]>(trimmed);
+            return items?.FirstOrDefault(item => !string.IsNullOrWhiteSpace(item));
+        }
+        catch (JsonException) { }
+    }
+    if (trimmed.StartsWith('"'))
+    {
+        var closing = trimmed.IndexOf('"', 1);
+        return closing > 1 ? trimmed[1..closing] : trimmed.Trim('"');
+    }
+    // Plain unquoted codex text output joins args with spaces; preserve spaces inside a .dll path when present.
+    var dllIndex = trimmed.IndexOf(".dll", StringComparison.OrdinalIgnoreCase);
+    if (dllIndex > 0)
+    {
+        var end = dllIndex + 4;
+        if (end == trimmed.Length || char.IsWhiteSpace(trimmed[end]))
+            return trimmed[..end].Trim();
+    }
+    return trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+}
+
+static bool PathsEqualSafe(string? left, string? right)
+{
+    if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return false;
+    try
+    {
+        return Path.GetFullPath(left).Equals(Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+    }
+    catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+    {
+        return false;
+    }
+}
+
+static string? ReadReleaseIdBeside(string? executable)
+{
+    if (string.IsNullOrWhiteSpace(executable)) return null;
+    var directory = Path.GetDirectoryName(executable);
+    if (string.IsNullOrWhiteSpace(directory)) return null;
+    var manifestPath = Path.Combine(directory, ReleaseManifestService.ManifestFileName);
+    if (File.Exists(manifestPath))
+    {
+        try
+        {
+            var manifest = JsonSerializer.Deserialize<ReleaseManifest>(File.ReadAllText(manifestPath).TrimStart('\uFEFF'), PipeProtocol.JsonOptions);
+            if (!string.IsNullOrWhiteSpace(manifest?.ReleaseId)) return manifest.ReleaseId;
+        }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { }
+    }
+    return Path.GetFileName(directory);
+}
+
+static string? HashFile(string path)
+{
+    if (!File.Exists(path)) return null;
+    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+}
 
 static RuntimeProcessInfo[] RuntimeProcesses(string processName, string? currentReleaseId)
 {
@@ -451,7 +605,7 @@ static RuntimeProcessInfo[] RuntimeProcesses(string processName, string? current
             string? executable = null;
             try { executable = process.MainModule?.FileName; }
             catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-            var releaseId = executable is null ? null : Path.GetFileName(Path.GetDirectoryName(executable));
+            var releaseId = ReadReleaseIdBeside(executable);
             var stale = !string.IsNullOrWhiteSpace(currentReleaseId)
                 && !string.Equals(releaseId, currentReleaseId, StringComparison.Ordinal);
             output.Add(new RuntimeProcessInfo(process.Id, executable, releaseId, stale));

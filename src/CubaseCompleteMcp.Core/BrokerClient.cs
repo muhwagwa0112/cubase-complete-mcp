@@ -75,11 +75,26 @@ public sealed class BrokerClient : IAsyncDisposable
         BrokerRequest request, CancellationToken cancellationToken)
     {
         LastRequestPhase = RequestPhase.NotSent;
+        byte[] payload;
+        try
+        {
+            payload = PipeProtocol.Serialize(request);
+        }
+        catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException)
+        {
+            // Local serialization/size errors happen before any pipe I/O; keep the active broker session intact.
+            var code = error is InvalidDataException ? "REQUEST_TOO_LARGE" : ErrorCodes.InvalidArgument;
+            var response = BrokerResponse.Failure(request.Id, ResultStatus.Error, code,
+                $"The request could not be sent to the broker; nothing was sent. {error.Message}",
+                executionState: ExecutionState.NotStarted) with { OperationId = request.OperationId };
+            return (response, null, RequestPhase.NotSent);
+        }
+
         try
         {
             await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
             LastRequestPhase = RequestPhase.Sending; // before any byte can leave
-            await PipeProtocol.WriteAsync(_stream!, request, cancellationToken).ConfigureAwait(false);
+            await PipeProtocol.WriteSerializedAsync(_stream!, payload, cancellationToken).ConfigureAwait(false);
             LastRequestPhase = RequestPhase.WaitingForResponse;
             var response = await PipeProtocol.ReadAsync<BrokerResponse>(_stream!, cancellationToken).ConfigureAwait(false)
                 ?? throw new EndOfStreamException("Cubase broker closed the connection without a response.");
@@ -123,17 +138,29 @@ public sealed class BrokerClient : IAsyncDisposable
             await pipe.ConnectAsync(300, cancellationToken).ConfigureAwait(false);
             return pipe;
         }
-        catch (TimeoutException)
+        catch (Exception error) when (error is TimeoutException or IOException)
         {
             await pipe.DisposeAsync().ConfigureAwait(false);
         }
+        catch
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         StartBroker();
+        var retriedLaunch = false;
         var deadline = Stopwatch.StartNew();
         Exception? lastError = null;
         while (deadline.Elapsed < TimeSpan.FromSeconds(8))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!retriedLaunch && deadline.Elapsed >= TimeSpan.FromSeconds(2.5))
+            {
+                // If the first launch raced with an idle-shutting-down broker holding the mutex, launch once more.
+                StartBroker();
+                retriedLaunch = true;
+            }
             var candidate = CreatePipe();
             try
             {
@@ -146,41 +173,69 @@ public sealed class BrokerClient : IAsyncDisposable
                 await candidate.DisposeAsync().ConfigureAwait(false);
                 await Task.Delay(150, cancellationToken).ConfigureAwait(false);
             }
+            catch
+            {
+                await candidate.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         throw new IOException("Cubase broker did not become available within 8 seconds.", lastError);
     }
 
     private static NamedPipeClientStream CreatePipe() => new(".", CubaseConstants.PipeName,
-        PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.WriteThrough);
+        PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.WriteThrough | PipeOptions.CurrentUserOnly);
 
     private static void StartBroker()
     {
         var explicitPath = Environment.GetEnvironmentVariable("CUBASE_COMPLETE_MCP_BROKER");
         var baseDirectory = AppContext.BaseDirectory;
-        var executable = explicitPath ?? Path.Combine(baseDirectory, "CubaseCompleteMcp.Broker.exe");
-        var dll = Path.Combine(baseDirectory, "CubaseCompleteMcp.Broker.dll");
-
         ProcessStartInfo startInfo;
-        if (File.Exists(executable))
+        if (!string.IsNullOrWhiteSpace(explicitPath))
         {
-            startInfo = new ProcessStartInfo(executable);
-        }
-        else if (File.Exists(dll))
-        {
-            startInfo = new ProcessStartInfo("dotnet", $"\"{dll}\"");
+            var resolved = Path.GetFullPath(explicitPath.Trim());
+            if (!File.Exists(resolved))
+            {
+                throw new FileNotFoundException(
+                    $"CUBASE_COMPLETE_MCP_BROKER points to a missing file: {resolved}", resolved);
+            }
+            startInfo = CreateBrokerStartInfo(resolved);
         }
         else
         {
-            throw new FileNotFoundException(
-                "Cubase broker executable was not found beside the MCP server. Set CUBASE_COMPLETE_MCP_BROKER to its path.",
-                executable);
+            var executable = Path.Combine(baseDirectory, "CubaseCompleteMcp.Broker.exe");
+            var dll = Path.Combine(baseDirectory, "CubaseCompleteMcp.Broker.dll");
+            if (File.Exists(executable))
+            {
+                startInfo = CreateBrokerStartInfo(executable);
+            }
+            else if (File.Exists(dll))
+            {
+                startInfo = CreateBrokerStartInfo(dll);
+            }
+            else
+            {
+                throw new FileNotFoundException(
+                    "Cubase broker executable was not found beside the MCP server. Set CUBASE_COMPLETE_MCP_BROKER to its path.",
+                    executable);
+            }
         }
 
         startInfo.UseShellExecute = false;
         startInfo.CreateNoWindow = true;
         startInfo.WindowStyle = ProcessWindowStyle.Hidden;
         Process.Start(startInfo)?.Dispose();
+    }
+
+    private static ProcessStartInfo CreateBrokerStartInfo(string targetPath)
+    {
+        if (targetPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            var info = new ProcessStartInfo("dotnet");
+            info.ArgumentList.Add(targetPath);
+            return info;
+        }
+        return new ProcessStartInfo(targetPath);
     }
 
     private async Task ResetAsync()

@@ -52,6 +52,39 @@ new live Cubase acceptance run is still required before treating them as live-va
   folders and `Cubase15`/`Cubase16` process names are resolved, the newest installed candidate is selected unless
   `CUBASE_COMPLETE_MCP_CUBASE_VERSION` overrides it, and backup/restore uses the selected preferences folder name
   (legacy 15 backups remain restorable). Cubase 16 is a best-effort candidate only and has not been live-tested.
+- Batch execution now enforces a monotonic `Stopwatch` deadline alongside `CancellationTokenSource.CancelAfter`,
+  propagates pre-dispatch batch-child cancellation so timeouts/cancellations finalize applied prefixes as
+  `PartiallyApplied` instead of stranding the journal, and defers non-confirm `Prepared` journal entries until inside
+  the mutation lease. `cubase_diagnostics(action="operation_status")` preserves `operation_id` through normalization,
+  `HostMutationAsync` journals post-dispatch UIA/COM/Win32 exceptions as `OutcomeUnknown`, and
+  `CubaseProcessInspector` safely handles elevated/exited Cubase processes and honours `CUBASE_COMPLETE_MCP_CUBASE_VERSION`.
+- WinMM MIDI transport moves `midiInAddBuffer` re-queuing and message dispatch off `MidiInProc` onto a pooled-buffer
+  worker loop, serializes lifecycle teardown with disposal cancellation and without native use-after-free, pairs
+  `(sessionId, epoch)` atomically in `CubaseMidiSession`, propagates read/hello cancellation without poisoning live
+  sessions, preserves driver epoch/pending requests on same-session liveness refreshes, and accepts `DRIVER_OFFLINE`
+  NACKs while discarding echoed request frames. `MidiProtocolV2` rejects high-bit lengths without overflow and
+  synchronizes bounded pending reassembly frames/bytes. Generated ES5 driver checks active page before session ID,
+  enforces unconditional `time_budget_ms` checks and forward-progress pagination, enforces strict finite-number
+  checks without JS coercion, scopes plug-in assignment keys by `root:channel_uid:object_id` with idle-time
+  re-validation, and supports `process_value` (including explicit `value: null`) on selected-track `mixer.set`.
+- UI automation and workflows harden foreground activation (`AttachThreadInput` + restore + poll), exclude minimized
+  windows from coordinate-bound snapshots/clicks and re-verify bounds after activation, clamp OCR upscaling to
+  `OcrEngine.MaxImageDimension`, require cross-scale token agreement on live multi-line project-activation prompts
+  while preserving line segmentation, reject ellipsized/dot-trimmed OCR export paths before `Path.GetFullPath`,
+  reject stale pre-existing WAVs on overwrite with streaming header validation (`WavFileValidator.ValidateFile`),
+  disambiguate case-insensitive duplicate MIDI import track names, refuse open foreign file dialogs before stopping
+  transport, match whole and fractional `Seconds` timestamps, verify recording-only transport stops, match exact
+  project window titles containing hyphens, and validate `ui.invoke` argument types before dispatch.
+- Named-pipe client enforces `PipeOptions.CurrentUserOnly`, keeps the active session intact on oversized local
+  requests (`REQUEST_TOO_LARGE`), preserves `execution_state` and `operation_id` on `RESPONSE_TOO_LARGE`, fixes
+  broker launch/retry/socket leaks, and runs the broker host synchronously on the mutex-owning thread with bounded
+  startup waits. `BackupService` performs atomic cross-version-checked restores with post-commit cleanup outside the
+  rollback block, streaming SHA-256, and reparse-point rejection on backup root/manifest/files; CLI uses
+  `codex mcp get --json` with space-safe `.dll` fallback and NTFS mount-point fallback on `--deactivate-legacy`;
+  `CubaseTools` exposes `time_budget_ms`, fixes read-only replay classification for `can_perform`/`compare_file`, and
+  rejects non-object `options`; `Directory.Packages.props` pins transitive `Microsoft.Extensions.*` abstractions to
+  `10.0.7` so flat published `Broker` and `Server` share matching assemblies; `scripts/publish.ps1` and CI/release
+  workflows handle PowerShell 5.1 stderr, `git status` exit codes, test failure counts, and anchored changelog extraction.
 
 ## 1.0.0 (2026-10-16)
 

@@ -20,7 +20,9 @@ New-Item -ItemType Directory -Force -Path $Output, $LogDirectory | Out-Null
 
 $gitSha = (& git -C $root rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $gitSha -notmatch '^[0-9a-f]{40}$') { throw 'git rev-parse failed' }
-$sourceDirty = @(& git -C $root status --porcelain).Count -gt 0
+$gitStatus = @(& git -C $root status --porcelain)
+if ($LASTEXITCODE -ne 0) { throw 'git status --porcelain failed' }
+$sourceDirty = $gitStatus.Count -gt 0
 if ($sourceDirty -and -not $AllowDirty) { throw 'The source tree is dirty. Commit first, or pass -AllowDirty for a development artifact.' }
 $dotnetSdk = (& dotnet --version).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'dotnet --version failed' }
@@ -35,8 +37,16 @@ if (Test-Path -LiteralPath $final) { throw "Release directory already exists: $f
 
 function Invoke-Logged([string]$Name, [scriptblock]$Command) {
     $log = Join-Path $LogDirectory "$releaseId-$Name.log"
-    & $Command *>&1 | Tee-Object -FilePath $log | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$Name failed (see $log)" }
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Command *>&1 | Tee-Object -FilePath $log | Out-Host
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($exitCode -ne 0) { throw "$Name failed (see $log)" }
     return $log
 }
 

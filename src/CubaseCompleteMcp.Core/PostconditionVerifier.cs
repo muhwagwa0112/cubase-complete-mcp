@@ -88,12 +88,34 @@ public static class PostconditionVerifier
 
     /// <summary>
     /// Canonical form for a host time string in a single time format: whitespace removed and numeric fields
-    /// compared without leading zeros ("001.02.01.000" and "1.2.1.0" are equal). Strings from different time
-    /// formats are never compared.
+    /// compared without leading zeros ("001.02.01.000" and "1.2.1.0" are equal). For "Seconds", fractional
+    /// digits after '.' trim trailing zeros instead of leading zeros so "0:00:01.050" and "0:00:01.50" stay distinct.
+    /// Strings from different time formats are never compared.
     /// </summary>
-    public static string CanonicalTimeText(string text)
+    public static string CanonicalTimeText(string text) => CanonicalTimeText(text, null);
+
+    public static string CanonicalTimeText(string text, string? timeFormat)
     {
         var compact = new string(text.Where(ch => !char.IsWhiteSpace(ch)).ToArray());
+        if (string.Equals(timeFormat, "Seconds", StringComparison.OrdinalIgnoreCase))
+        {
+            var dot = compact.LastIndexOf('.');
+            if (dot >= 0)
+            {
+                var whole = CanonicalIntegerFields(compact[..dot]);
+                var fracRaw = compact[(dot + 1)..];
+                if (fracRaw.Length > 0 && fracRaw.All(char.IsAsciiDigit))
+                {
+                    var frac = fracRaw.TrimEnd('0');
+                    return frac.Length > 0 ? whole + "." + frac : whole;
+                }
+            }
+        }
+        return CanonicalIntegerFields(compact);
+    }
+
+    private static string CanonicalIntegerFields(string compact)
+    {
         var parts = new List<string>();
         var current = new System.Text.StringBuilder();
         foreach (var ch in compact)

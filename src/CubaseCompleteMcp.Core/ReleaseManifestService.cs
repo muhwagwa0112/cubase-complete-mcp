@@ -104,6 +104,7 @@ public static class ReleaseManifestService
         RejectReparse(root, root);
         var manifestPath = Path.Combine(root, ManifestFileName);
         if (!File.Exists(manifestPath)) throw new InvalidDataException("release-manifest.json is missing.");
+        RejectReparse(root, manifestPath);
         var manifestSha = HashFile(manifestPath);
         if (options.ExpectedManifestSha256 is { } expected && !expected.Equals(manifestSha, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("The release manifest hash differs from the expected candidate manifest hash.");
@@ -118,7 +119,7 @@ public static class ReleaseManifestService
             throw new InvalidDataException("Release manifest is not a valid schema 2 manifest: " + error.Message, error);
         }
         if (manifest.SchemaVersion != 2) throw new InvalidDataException("Unsupported release manifest schema; schema 2 is required.");
-        if (!manifest.Configuration.Equals("Release", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(manifest.Configuration, "Release", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Only Release configuration can be registered.");
         if (manifest.SourceDirty && !options.AllowDirtySource)
             throw new InvalidDataException("The release was built from a dirty source tree; it is a development artifact and cannot be registered.");
@@ -127,8 +128,10 @@ public static class ReleaseManifestService
                      ("driver_build_id", manifest.DriverBuildId), ("release_id", manifest.ReleaseId) })
             if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException($"Release manifest provenance is incomplete: {name}.");
         if (!IsSha256(manifest.CatalogInputSha256)) throw new InvalidDataException("catalog_input_sha256 is invalid.");
-        if (manifest.PipeProtocolVersion != CubaseConstants.PipeProtocolVersion || manifest.DriverContractVersion != CubaseConstants.DriverContractVersion)
-            throw new InvalidDataException("Release pipe protocol or driver contract version does not match this client.");
+        if (manifest.PipeProtocolVersion != CubaseConstants.PipeProtocolVersion
+            || manifest.MidiWireProtocolVersion != CubaseConstants.MidiWireProtocolVersion
+            || manifest.DriverContractVersion != CubaseConstants.DriverContractVersion)
+            throw new InvalidDataException("Release pipe, MIDI wire, or driver contract version does not match this client.");
         if (manifest.Files is null || manifest.Files.Count == 0) throw new InvalidDataException("Release manifest lists no files.");
 
         var listed = new HashSet<string>(StringComparer.Ordinal);

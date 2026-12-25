@@ -15,9 +15,19 @@ public static class PipeProtocol
         WriteIndented = false
     };
 
-    public static async Task WriteAsync<T>(Stream stream, T value, CancellationToken cancellationToken = default)
+    public static byte[] Serialize<T>(T value)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
+        if (payload.Length > MaximumMessageBytes)
+        {
+            throw new InvalidDataException($"Pipe message exceeds {MaximumMessageBytes} bytes.");
+        }
+        return payload;
+    }
+
+    public static async Task WriteSerializedAsync(Stream stream, ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken = default)
+    {
         if (payload.Length > MaximumMessageBytes)
         {
             throw new InvalidDataException($"Pipe message exceeds {MaximumMessageBytes} bytes.");
@@ -29,6 +39,9 @@ public static class PipeProtocol
         await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    public static Task WriteAsync<T>(Stream stream, T value, CancellationToken cancellationToken = default) =>
+        WriteSerializedAsync(stream, Serialize(value), cancellationToken);
 
     public static async Task<T?> ReadAsync<T>(Stream stream, CancellationToken cancellationToken = default)
     {

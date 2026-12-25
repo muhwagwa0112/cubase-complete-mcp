@@ -14,12 +14,16 @@ public sealed partial class CubaseController
     private const int PluginCatalogLimit = 5000;
 
     private bool DriverListsPlugins => ReadBool((_driver.Hello?.Capabilities as JsonObject)?["plugin_catalog"]) == true;
+    private bool DriverHasPluginManager => DriverListsPlugins
+        || ReadBool((_driver.Hello?.Capabilities as JsonObject)?["api_1_3_plugin_manager"]) == true;
 
     /// <summary>Hex digits of a plug-in class UID in upper case, so host spellings with braces or dashes compare equal.</summary>
     internal static string NormalizePluginUid(string uid) => new string(uid.Where(Uri.IsHexDigit).ToArray()).ToUpperInvariant();
 
     private async Task<PluginCatalogSnapshot> PluginCatalogAsync(TargetIdentity? target, long? slotObjectId, CancellationToken cancellationToken)
     {
+        if (_driver.Hello is null)
+            _ = await _driver.TryHandshakeAsync(TimeSpan.FromMilliseconds(900), cancellationToken).ConfigureAwait(false);
         if (!DriverListsPlugins) return await _plugins.GetCatalogAsync(cancellationToken).ConfigureAwait(false);
         const string source = "midi_remote_api_1_3_plugin_manager";
         var entries = new List<PluginCatalogEntry>();
@@ -55,7 +59,7 @@ public sealed partial class CubaseController
 
     private async Task<SlotObservation> ObserveSlotAsync(TargetIdentity target, long slotObjectId, CancellationToken cancellationToken)
     {
-        if (!DriverListsPlugins) return new SlotObservation(await _plugins.ObserveSlotPluginUidAsync(target, slotObjectId, cancellationToken).ConfigureAwait(false), null);
+        if (!DriverHasPluginManager) return new SlotObservation(await _plugins.ObserveSlotPluginUidAsync(target, slotObjectId, cancellationToken).ConfigureAwait(false), null);
         var args = TargetArguments(target);
         args["action"] = "inspect_slot";
         args["object_id"] = slotObjectId;

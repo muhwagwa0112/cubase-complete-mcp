@@ -17,14 +17,14 @@ public static class BrokerCompatibility
     {
         var legacy = clientProtocolVersion is null || clientProtocolVersion < broker.PipeProtocolVersion;
         var protocolCompatible = clientProtocolVersion == broker.PipeProtocolVersion;
-        var releaseMismatch = !string.IsNullOrWhiteSpace(clientReleaseId)
-            && !string.IsNullOrWhiteSpace(broker.ReleaseId)
-            && !clientReleaseId.Equals(broker.ReleaseId, StringComparison.Ordinal);
+        var releaseMismatch = protocolCompatible
+            && (!string.IsNullOrWhiteSpace(clientReleaseId) || !string.IsNullOrWhiteSpace(broker.ReleaseId))
+            && !string.Equals(clientReleaseId ?? string.Empty, broker.ReleaseId ?? string.Empty, StringComparison.Ordinal);
         var warnings = new List<string>();
         if (clientProtocolVersion is null)
             warnings.Add("The client did not identify its pipe protocol version; protocol 2 requires it, so the request was refused.");
         if (releaseMismatch)
-            warnings.Add($"Client Release '{clientReleaseId}' differs from Broker Release '{broker.ReleaseId}'.");
+            warnings.Add($"Client Release '{clientReleaseId ?? "(development)"}' differs from Broker Release '{broker.ReleaseId ?? "(development)"}'.");
         return new BrokerCompatibilityResult(protocolCompatible, legacy, releaseMismatch, warnings.ToArray());
     }
 }

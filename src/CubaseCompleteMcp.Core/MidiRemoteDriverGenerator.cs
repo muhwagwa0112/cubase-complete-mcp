@@ -264,7 +264,7 @@ function decodeChunk(message) {
     raw = unpack7(message.slice(4, message.length - 1));
     if (raw.length < HEADER_BYTES + CRC_BYTES || raw[0] !== 0x43 || raw[1] !== 0x42 || raw[2] !== 0x32 || raw[3] !== 2 || raw[5] !== 0) { throw new Error('invalid v2 frame header'); }
     length = readUIntBE(raw, 24, 4); expected = HEADER_BYTES + length + CRC_BYTES;
-    if (raw.length !== expected) { throw new Error('frame length mismatch'); }
+    if (length > MAX_LOGICAL_BYTES || raw.length !== expected) { throw new Error('frame length mismatch'); }
     payloadEnd = HEADER_BYTES + length; expectedCrc = readUIntBE(raw, payloadEnd, 4); actualCrc = crc32(raw, payloadEnd);
     if (expectedCrc !== actualCrc) { throw new Error('CRC32 mismatch'); }
     return {kind: raw[4], sessionId: readUIntBE(raw, 6, 4), requestId: readUIntBE(raw, 10, 4), sequence: readUIntBE(raw, 14, 4), opcode: readUIntBE(raw, 18, 2), chunkIndex: readUIntBE(raw, 20, 2), chunkCount: readUIntBE(raw, 22, 2), payload: raw.slice(HEADER_BYTES, payloadEnd)};
@@ -276,9 +276,13 @@ function acceptChunk(frame) {
     if (frame.chunkCount === 1) { return frame; }
     key = frame.kind + ':' + frame.sessionId + ':' + frame.requestId + ':' + frame.opcode;
     pending = runtime.pendingChunks[key];
-    if (!pending) { if (pendingCount >= MAX_PENDING_REQUESTS) { throw new Error('request backpressure limit reached'); } pending = {count: frame.chunkCount, parts: [], received: 0, createdAt: now}; runtime.pendingChunks[key] = pending; }
+    if (!pending) { if (pendingCount >= MAX_PENDING_REQUESTS) { throw new Error('request backpressure limit reached'); } pending = {count: frame.chunkCount, parts: [], received: 0, bytes: 0, createdAt: now}; runtime.pendingChunks[key] = pending; }
     if (pending.count !== frame.chunkCount) { delete runtime.pendingChunks[key]; throw new Error('chunk count changed'); }
-    if (!pending.parts[frame.chunkIndex]) { pending.parts[frame.chunkIndex] = frame.payload; pending.received += 1; }
+    if (!pending.parts[frame.chunkIndex]) {
+        pending.bytes += frame.payload.length;
+        if (pending.bytes > MAX_LOGICAL_BYTES) { delete runtime.pendingChunks[key]; throw new Error('payload too large'); }
+        pending.parts[frame.chunkIndex] = frame.payload; pending.received += 1;
+    }
     if (pending.received !== pending.count) { return null; }
     joined = [];
     for (i = 0; i < pending.count; i += 1) { if (!pending.parts[i]) { return null; } Array.prototype.push.apply(joined, pending.parts[i]); if (joined.length > MAX_LOGICAL_BYTES) { delete runtime.pendingChunks[key]; throw new Error('payload too large'); } }
@@ -288,7 +292,7 @@ function cacheKey(frame) { return frame ? frame.sessionId + ':' + frame.requestI
 function payloadDigest(frame) { return frame && frame.payload ? frame.opcode + ':' + frame.payload.length + ':' + crc32(frame.payload, frame.payload.length) : ''; }
 function remember(frame, kind, envelope) { var key = cacheKey(frame), keys, i; if (!key || !frame.payload) { return; } runtime.completed[key] = {kind: kind, envelope: envelope, digest: payloadDigest(frame), at: new Date().getTime()}; keys = Object.keys(runtime.completed); if (keys.length > REQUEST_CACHE_LIMIT) { keys.sort(function (a, b) { return runtime.completed[a].at - runtime.completed[b].at; }); for (i = 0; i < keys.length - REQUEST_CACHE_LIMIT; i += 1) { delete runtime.completed[keys[i]]; } } }
 function respond(frame, data, verified) { var envelope = {ok: true, data: data || {}, verified: verified !== false, revision: runtime.revision}; remember(frame, KIND.response, envelope); sendEnvelope(KIND.response, frame.requestId, frame.opcode, envelope); }
-function fail(frame, code, message, details) { var envelope = {ok: false, error: {code: code, message: message, details: details || {}}, revision: runtime.revision}; if (code !== 'REQUEST_ID_CONFLICT' && code !== 'STALE_SESSION' && code !== 'PROTOCOL_ERROR') { remember(frame, KIND.nack, envelope); } sendEnvelope(KIND.nack, frame ? frame.requestId : 0, frame ? frame.opcode : OPCODE.error, envelope); }
+function fail(frame, code, message, details) { var envelope = {ok: false, error: {code: code, message: message, details: details || {}}, revision: runtime.revision}; if (code !== 'REQUEST_ID_CONFLICT' && code !== 'STALE_SESSION' && code !== 'PROTOCOL_ERROR' && code !== 'DRIVER_OFFLINE') { remember(frame, KIND.nack, envelope); } sendEnvelope(KIND.nack, frame ? frame.requestId : 0, frame ? frame.opcode : OPCODE.error, envelope); }
 function emitState(key, value) { runtime.revision += 1; runtime.stateRevision[key] = runtime.revision; if (runtime.active && runtime.device) { sendEnvelope(KIND.event, 0, OPCODE['state.event'], {ok: true, data: {key: key, value: value}, verified: true, revision: runtime.revision}); } }
 function hostVersion() { var value = midiremote_api.mDefaults && midiremote_api.mDefaults.mAppVersion; return value && value.getVersionString ? value.getVersionString() : ''; }
 
@@ -407,6 +411,7 @@ makeDirectRoot('focused_quick_controls', page.mHostAccess.mFocusedQuickControls)
 // do not see a stale or partially updated child list.
 function refreshRoot(root) { if (root && root.update && runtime.mapping) { root.update(runtime.mapping); } return root; }
 function directRoot(name) { var root = runtime.directRoots[name || 'selected_track']; if (!root) { throw codedError('UNSUPPORTED_CAPABILITY', 'DirectAccess root is unavailable: ' + name); } return refreshRoot(root); }
+function isFiniteNumber(value) { return typeof value === 'number' && isFinite(value); }
 function intArg(value, fallback, minimum, maximum) {
     var parsed;
     if (value === undefined || value === null || value === '') { return fallback; }
@@ -420,17 +425,20 @@ function intArg(value, fallback, minimum, maximum) {
 function readBudget(args, parameters) {
     return {remaining: parameters, read: 0, exhausted: null, deadline: new Date().getTime() + intArg(args.time_budget_ms, 1000, 20, 3000)};
 }
-function outOfTime(budget) { if (budget.exhausted === null && new Date().getTime() >= budget.deadline) { budget.exhausted = 'time'; } return budget.exhausted === 'time'; }
+function outOfTime(budget) {
+    if (new Date().getTime() >= budget.deadline) { budget.exhausted = 'time'; return true; }
+    return budget.exhausted === 'time';
+}
 function directObject(root, objectId, includeParameters, parameterLimit, budget, parameterOffset) {
     var result = {object_id: objectId, unique_name: root.getObjectUniqueName(runtime.mapping, objectId), unique_id: root.getObjectUniqueIDString(runtime.mapping, objectId), title: root.getObjectTitle(runtime.mapping, objectId), parameters: []};
-    var start, count, total, i, tag, parameter;
+    var start, count, total, i, tag, parameter, cappedByBudget = false;
     if (root.getObjectTypeName) { result.type = root.getObjectTypeName(runtime.mapping, objectId); }
     total = root.getNumberOfParameters(runtime.mapping, objectId);
     result.parameter_total = total;
     if (!includeParameters) { result.parameters_omitted = true; return result; }
     start = Math.min(parameterOffset || 0, total);
     count = Math.min(total - start, parameterLimit);
-    if (count > budget.remaining) { count = budget.remaining; budget.exhausted = 'parameters'; }
+    if (count > budget.remaining) { count = budget.remaining; cappedByBudget = true; }
     result.parameter_offset = start;
     for (i = start; i < start + count && !outOfTime(budget); i += 1) {
             tag = root.getParameterTagByIndex(runtime.mapping, objectId, i);
@@ -441,6 +449,7 @@ function directObject(root, objectId, includeParameters, parameterLimit, budget,
             if (root.getParameterEditLockState) { parameter.edit_locked = root.getParameterEditLockState(runtime.mapping, objectId, tag); }
         result.parameters.push(parameter);
     }
+    if (cappedByBudget && budget.exhausted === null) { budget.exhausted = 'parameters'; }
     budget.remaining -= result.parameters.length; budget.read += result.parameters.length;
     result.parameters_truncated = start + result.parameters.length < total;
     if (result.parameters_truncated) { result.next_parameter_offset = start + result.parameters.length; }
@@ -477,21 +486,22 @@ function directSnapshot(args, scope) {
         if (item.depth >= maxDepth) { if (index > nodeOffset) { depthLimited += count; } }
         else { for (i = 0; i < count; i += 1) { if (index + queue.length >= discoverLimit) { nodeLimited += 1; } else { queue.push({id: root.getChildObjectID(runtime.mapping, item.id, i), depth: item.depth + 1, parent: item.id}); } } }
     }
-    var more = queue.length > 0 || nodeLimited > 0;
+    var skipTimedOut = queue.length > 0 && index <= nodeOffset;
+    var more = index > nodeOffset && (queue.length > 0 || nodeLimited > 0);
     return {root: scope.name, base_object_id: base, target: scope.identity, node_offset: nodeOffset, nodes: nodes, parameters_read: budget.read,
-        truncated: more || depthLimited > 0 || parametersTruncated > 0 || budget.exhausted !== null,
+        truncated: more || skipTimedOut || depthLimited > 0 || parametersTruncated > 0 || budget.exhausted !== null,
         continuation: more ? {node_offset: index} : null,
         limits: {max_nodes: maxNodes, max_depth: maxDepth, max_parameters: parameterLimit, max_total_parameters: parameterBudget,
             time_budget_ms: intArg(args.time_budget_ms, 1000, 20, 3000), include_parameters: includeParameters},
         truncation: {queued_nodes_unvisited: queue.length, node_limit_children: nodeLimited, depth_limit_children: depthLimited, nodes_with_truncated_parameters: parametersTruncated,
-            budget_exhausted: budget.exhausted}};
+            budget_exhausted: budget.exhausted, skip_walk_timed_out: skipTimedOut}};
 }
 // The parameters of one object (for example a plug-in on the Stereo Out channel), paged by parameter_offset, with its
 // direct children listed for navigation. Reads only; the object must lie inside the scope.
 function objectRead(args, scope) {
-    var objectId = Number(args.object_id), parameterLimit = intArg(args.max_parameters, 128, 1, 1024), offset = intArg(args.parameter_offset, 0, 0, 1000000);
+    var objectId = args.object_id, parameterLimit = intArg(args.max_parameters, 128, 1, 1024), offset = intArg(args.parameter_offset, 0, 0, 1000000);
     var budget = readBudget(args, parameterLimit), result, count, i, childId, children = [];
-    if (!isFinite(objectId)) { throw codedError('INVALID_ARGUMENT', 'object_id must be a number'); }
+    if (!isFiniteNumber(objectId)) { throw codedError('INVALID_ARGUMENT', 'object_id must be a number'); }
     if (!objectInTree(scope.root, objectId, 4096, scope.start)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id ' + args.object_id + ' is not part of the ' + (scope.identity ? 'resolved target' : scope.name + ' root')); }
     result = directObject(scope.root, objectId, true, parameterLimit, budget, offset);
     count = scope.root.getNumberOfChildObjects(runtime.mapping, objectId);
@@ -656,10 +666,11 @@ function findPannerParameter(root, objectId, aliases, samples) {
 function targetParameter(args) {
     var identity = resolveTarget(args.target), root = mixerRoot(), objectId = identity.object_id, found, tag;
     if (args.parameter_tag !== undefined && args.parameter_tag !== null) {
-        tag = Number(args.parameter_tag);
-        if (!isFinite(tag)) { throw codedError('INVALID_ARGUMENT', 'parameter_tag must be a number'); }
+        if (!isFiniteNumber(args.parameter_tag)) { throw codedError('INVALID_ARGUMENT', 'parameter_tag must be a number'); }
+        tag = args.parameter_tag;
         if (args.object_id !== undefined && args.object_id !== null) {
-            objectId = Number(args.object_id);
+            if (!isFiniteNumber(args.object_id)) { throw codedError('INVALID_ARGUMENT', 'object_id must be a number'); }
+            objectId = args.object_id;
             if (!objectInTree(root, objectId, 1024, identity.object_id)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id ' + args.object_id + ' is not part of the resolved channel'); }
         }
         found = {tag: tag, title: root.getParameterTitle(runtime.mapping, objectId, tag, 256)};
@@ -772,7 +783,7 @@ function setMixer(args) {
     }
     if (!args.expected_selected) { throw codedError('TARGET_REQUIRED', 'mixer.set requires target or expected_selected'); }
     guard = assertSelected(args.expected_selected);
-    value = args.value;
+    value = args.value !== undefined && args.value !== null ? args.value : args.process_value;
     if (args.parameter === 'volume' || args.parameter === 'pan') {
         surfaceValue = args.parameter === 'volume' ? surface.volume : surface.pan; key = args.parameter;
         if (typeof value !== 'number' || !isFinite(value) || value < 0 || value > 1) { throw codedError('INVALID_ARGUMENT', 'mixer value must be normalized between 0 and 1'); }
@@ -798,8 +809,9 @@ function getMixer(args) {
     return {selected: selectedIdentity(), state: runtime.state, state_revision: runtime.stateRevision, source: 'callback_mirror', fresh: false};
 }
 function directSet(args) {
-    var root, objectId = Number(args.object_id), tag = Number(args.parameter_tag), result, guard = null, identity = null;
-    if (!isFinite(objectId) || !isFinite(tag)) { throw codedError('INVALID_ARGUMENT', 'object_id and parameter_tag are required numbers'); }
+    var root, objectId, tag, result, guard = null, identity = null;
+    if (!isFiniteNumber(args.object_id) || !isFiniteNumber(args.parameter_tag)) { throw codedError('INVALID_ARGUMENT', 'object_id and parameter_tag are required numbers'); }
+    objectId = args.object_id; tag = args.parameter_tag;
     if (args.target) { identity = resolveTarget(args.target); root = mixerRoot(); }
     else if (args.expected_selected && (args.root || 'selected_track') === 'selected_track') { guard = assertSelected(args.expected_selected); root = directRoot('selected_track'); }
     else { throw codedError('TARGET_REQUIRED', 'direct writes require a target channel or expected_selected on the selected_track root'); }
@@ -812,11 +824,11 @@ function directSet(args) {
 // parameters; otherwise the call is a bounded snapshot of the target channel's subtree or of a DirectAccess root.
 function directGet(args) {
     var root, identity, objectId, tag, scope;
-    if (args.object_id !== undefined && args.parameter_tag !== undefined && (args.target || args.expected_selected)) {
+    if (args.object_id !== undefined && args.object_id !== null && args.parameter_tag !== undefined && args.parameter_tag !== null && (args.target || args.expected_selected)) {
         if (args.target) { identity = resolveTarget(args.target); root = mixerRoot(); }
         else { identity = assertSelected(args.expected_selected); root = directRoot('selected_track'); }
-        objectId = Number(args.object_id); tag = Number(args.parameter_tag);
-        if (!isFinite(objectId) || !isFinite(tag)) { throw codedError('INVALID_ARGUMENT', 'object_id and parameter_tag must be numbers'); }
+        if (!isFiniteNumber(args.object_id) || !isFiniteNumber(args.parameter_tag)) { throw codedError('INVALID_ARGUMENT', 'object_id and parameter_tag must be numbers'); }
+        objectId = args.object_id; tag = args.parameter_tag;
         if (!objectInTree(root, objectId, 1024, args.target ? identity.object_id : undefined)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is not part of the resolved target'); }
         return {target: identity, object_id: objectId, read: readParameter(root, objectId, tag), fresh: true};
     }
@@ -857,15 +869,19 @@ function firstInsertSlot(root, channelId) {
 function pluginCatalog(args) {
     var located, manager, slotId, collections, index, collection, entries, offset, limit, i, entry, page = [];
     if (args.target || args.expected_selected) { located = pluginRoot(args); }
-    else { located = {root: directRoot('selected_track'), guard: null, scope: undefined}; }
+    else { located = {root: directRoot('selected_track'), rootName: 'selected_track', guard: null, scope: undefined}; }
     manager = located.root.mPluginManager;
     if (!manager || typeof manager.getPluginCollectionByIndex !== 'function') {
         return {available: false, reason: 'PLUGIN_CATALOG_UNAVAILABLE', plugin_manager_present: !!manager, entries: []};
     }
-    slotId = args.object_id !== undefined && args.object_id !== null ? Number(args.object_id)
-        : firstInsertSlot(located.root, located.scope === undefined ? located.root.getBaseObjectID(runtime.mapping) : located.scope);
+    if (args.object_id !== undefined && args.object_id !== null) {
+        if (!isFiniteNumber(args.object_id) || args.object_id < 0) { throw codedError('INVALID_ARGUMENT', 'object_id must be a non-negative finite number'); }
+        slotId = args.object_id;
+    } else {
+        slotId = firstInsertSlot(located.root, located.scope === undefined ? located.root.getBaseObjectID(runtime.mapping) : located.scope);
+    }
     if (slotId === null || !isFinite(slotId)) { throw codedError('TARGET_SCOPE_MISMATCH', 'no insert slot was found for the plug-in catalog'); }
-    if (located.scope !== undefined && !objectInTree(located.root, slotId, 1024, located.scope)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is not a slot of the resolved target'); }
+    if (!objectInTree(located.root, slotId, 1024, located.scope)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is not a slot of the resolved target'); }
     collections = manager.getNumberOfPluginCollections(runtime.mapping, slotId);
     index = args.collection_index !== undefined && args.collection_index !== null ? Number(args.collection_index)
         : manager.getIndexOfActivePluginCollection(runtime.mapping, slotId);
@@ -883,12 +899,13 @@ function pluginCatalog(args) {
         offset: offset, entries: page};
 }
 function pluginRoot(args) {
-    if (args.target) { return {root: mixerRoot(), guard: null, scope: resolveTarget(args.target).object_id}; }
-    if (args.expected_selected) { return {root: directRoot('selected_track'), guard: assertSelected(args.expected_selected), scope: undefined}; }
+    var resolved, guard;
+    if (args.target) { resolved = resolveTarget(args.target); return {root: mixerRoot(), rootName: 'mixer', channelUid: resolved.unique_id, guard: null, scope: resolved.object_id}; }
+    if (args.expected_selected) { guard = assertSelected(args.expected_selected); return {root: directRoot('selected_track'), rootName: 'selected_track', channelUid: guard.unique_id, guard: guard, scope: undefined}; }
     throw codedError('TARGET_REQUIRED', 'plug-in slot operations require a target channel or expected_selected');
 }
 function pluginGet(args) {
-    var located, manager;
+    var located, objectId;
     if (args.action === 'catalog') {
         // API 1.3 lists the plug-ins a slot can hold, with their class UIDs. Without it no UID list exists, and UIDs
         // are never synthesised from names.
@@ -896,9 +913,11 @@ function pluginGet(args) {
     }
     if (args.action === 'inspect_slot') {
         located = pluginRoot(args);
-        if (!isFinite(Number(args.object_id))) { throw codedError('INVALID_ARGUMENT', 'object_id of the plug-in slot is required'); }
-        return {slot: pluginSlotState(located.root, Number(args.object_id)), target: located.guard,
-            assignment: assignmentState(Number(args.object_id)),
+        if (!isFiniteNumber(args.object_id) || args.object_id < 0) { throw codedError('INVALID_ARGUMENT', 'object_id of the plug-in slot is required'); }
+        objectId = args.object_id;
+        if (!objectInTree(located.root, objectId, 1024, located.scope)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is not a slot of the resolved target'); }
+        return {slot: pluginSlotState(located.root, objectId), target: located.guard,
+            assignment: assignmentState(located.rootName, located.channelUid, objectId),
             api_1_3_plugin_manager: !!(located.root.mPluginManager && located.root.mPluginManager.trySetSlotPlugin)};
     }
     return directGet(args);
@@ -909,8 +928,9 @@ function pluginGet(args) {
 // the next idle callback performs it (one load per idle callback) and records the host's answer for inspect_slot.
 var pendingAssignments = [];
 var ASSIGNMENT_STALE_MS = 120000;
-function assignmentState(slotId) {
-    var entry = runtime.assignments[slotId], copy = {}, key;
+function assignmentKey(rootName, channelUid, slotId) { return String(rootName || 'selected_track') + ':' + String(channelUid || '') + ':' + String(slotId); }
+function assignmentState(rootName, channelUid, slotId) {
+    var entry = runtime.assignments[assignmentKey(rootName, channelUid, slotId)], copy = {}, key;
     if (!entry) { return null; }
     for (key in entry) { if (Object.prototype.hasOwnProperty.call(entry, key)) { copy[key] = entry[key]; } }
     return copy;
@@ -922,32 +942,52 @@ function assignmentBusy(entry) {
     return entry.state === 'running' && new Date().getTime() - entry.started_at < ASSIGNMENT_STALE_MS;
 }
 function runAssignment(job, activeMapping) {
+    var located, currentSlot, manager;
     job.entry.state = 'running'; job.entry.started_at = new Date().getTime();
     try {
-        job.entry.accepted = !!job.manager.trySetSlotPlugin(activeMapping, job.objectId, job.uid, job.dontAskDiscard);
+        if (!runtime.active || !runtime.mapping) { throw codedError('DRIVER_OFFLINE', 'the driver page is not active'); }
+        located = pluginRoot({target: job.target, expected_selected: job.expectedSelected});
+        if (!objectInTree(located.root, job.objectId, 1024, located.scope)) {
+            throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is no longer a slot of the resolved target');
+        }
+        currentSlot = pluginSlotState(located.root, job.objectId);
+        if (job.expectedSlotUniqueId !== undefined && job.expectedSlotUniqueId !== currentSlot.unique_id) {
+            throw codedError('TARGET_CHANGED', 'the slot content changed before the queued assignment ran');
+        }
+        manager = located.root.mPluginManager;
+        if (!manager || !manager.trySetSlotPlugin) {
+            throw codedError('UNSUPPORTED_CAPABILITY', 'plug-in slot assignment requires MIDI Remote API 1.3');
+        }
+        job.entry.accepted = !!manager.trySetSlotPlugin(activeMapping, job.objectId, job.uid, job.dontAskDiscard);
         job.entry.state = 'completed';
     } catch (error) {
-        job.entry.state = 'failed'; job.entry.error = String(error && error.message ? error.message : error);
+        job.entry.state = 'failed';
+        job.entry.error = String(error && error.message ? error.message : error);
+        if (error && error.code) { job.entry.error_code = error.code; }
     }
     job.entry.finished_at = new Date().getTime();
 }
 function pluginSet(args) {
-    var located, manager, objectId, before, entry, dispatchRevision;
+    var located, manager, objectId, before, entry, dispatchRevision, key;
     if (args.action === 'set_parameter') { return directSet(args); }
     if (args.action !== 'assign') { throw codedError('INVALID_ACTION', 'plugin action is unavailable; supported actions are set_parameter and assign'); }
-    located = pluginRoot(args); manager = located.root.mPluginManager; objectId = Number(args.object_id);
+    located = pluginRoot(args); manager = located.root.mPluginManager;
     if (!manager || !manager.trySetSlotPlugin) { throw codedError('UNSUPPORTED_CAPABILITY', 'plug-in slot assignment requires MIDI Remote API 1.3; this host does not expose mPluginManager.trySetSlotPlugin'); }
-    if (!isFinite(objectId) || objectId < 0) { throw codedError('INVALID_ARGUMENT', 'object_id of the target plug-in slot is required'); }
+    if (typeof args.object_id !== 'number' || !isFinite(args.object_id) || args.object_id < 0) { throw codedError('INVALID_ARGUMENT', 'object_id of the target plug-in slot is required'); }
+    objectId = args.object_id;
     if (typeof args.plugin_uid !== 'string' || args.plugin_uid.length === 0) { throw codedError('INVALID_ARGUMENT', 'plugin_uid is required for plug-in slot assignment'); }
     if (!objectInTree(located.root, objectId, 1024, located.scope)) { throw codedError('TARGET_SCOPE_MISMATCH', 'object_id is not a slot of the resolved target'); }
-    if (assignmentBusy(runtime.assignments[objectId])) { throw codedError('ASSIGNMENT_PENDING', 'an earlier plug-in assignment to this slot has not finished; nothing was changed', {assignment: assignmentState(objectId)}); }
+    key = assignmentKey(located.rootName, located.channelUid, objectId);
+    if (assignmentBusy(runtime.assignments[key])) { throw codedError('ASSIGNMENT_PENDING', 'an earlier plug-in assignment to this slot has not finished; nothing was changed', {assignment: assignmentState(located.rootName, located.channelUid, objectId)}); }
     before = pluginSlotState(located.root, objectId);
     if (args.expected_slot_unique_id !== undefined && args.expected_slot_unique_id !== before.unique_id) { throw codedError('TARGET_CHANGED', 'the slot content changed after the assignment was planned; nothing was changed', {observed: before}); }
     runtime.revision += 1; dispatchRevision = runtime.revision;
-    entry = {slot_object_id: objectId, plugin_uid: args.plugin_uid, state: 'queued', accepted: null, dispatch_revision: dispatchRevision, queued_at: new Date().getTime()};
-    runtime.assignments[objectId] = entry;
-    pendingAssignments.push({manager: manager, objectId: objectId, uid: args.plugin_uid, dontAskDiscard: args.confirm_replace === true, entry: entry});
-    return receipt('assign', true, {accepted: null, deferred: true, assignment: assignmentState(objectId), dont_ask_discard: args.confirm_replace === true,
+    entry = {slot_object_id: objectId, root: located.rootName, channel_unique_id: located.channelUid, plugin_uid: args.plugin_uid, state: 'queued', accepted: null, dispatch_revision: dispatchRevision, queued_at: new Date().getTime()};
+    runtime.assignments[key] = entry;
+    pendingAssignments.push({target: args.target || null, expectedSelected: args.expected_selected || null,
+        expectedSlotUniqueId: args.expected_slot_unique_id !== undefined ? args.expected_slot_unique_id : before.unique_id,
+        objectId: objectId, uid: args.plugin_uid, dontAskDiscard: args.confirm_replace === true, entry: entry});
+    return receipt('assign', true, {accepted: null, deferred: true, assignment: assignmentState(located.rootName, located.channelUid, objectId), dont_ask_discard: args.confirm_replace === true,
         prior_slot: before, requested_plugin_uid: args.plugin_uid, target: located.guard, dispatch_revision: dispatchRevision,
         note: 'The assignment runs on the next idle callback. inspect_slot reports its state; the slot child object names the loaded plug-in class UID, and the broker decides verification.'});
 }
@@ -965,10 +1005,12 @@ function capabilities() {
 function dispatch(frame, envelope) {
     var operation = envelope.operation, args = envelope.arguments || {}, result, cached;
     if (operation === 'system.hello') {
+        if (!runtime.active || !runtime.mapping) { fail(frame, 'DRIVER_OFFLINE', 'the driver page is not active', {client_nonce: args.client_nonce || ''}); return; }
         respond(frame, {session_id: runtime.sessionId, client_nonce: args.client_nonce || '', driver_contract_version: DRIVER_CONTRACT_VERSION,
             driver_build_id: DRIVER_BUILD_ID, capabilities: capabilities()}, true);
         return;
     }
+    if (!runtime.active || !runtime.mapping) { fail(frame, 'DRIVER_OFFLINE', 'the driver page is not active'); return; }
     // Stale sessions are refused before the request cache is consulted, so an old session can never receive a
     // cached (or new) result for a request it did not own in this activation.
     if (frame.sessionId !== runtime.sessionId) { fail(frame, 'STALE_SESSION', 'request targets a stale driver session', {expected: runtime.sessionId, received: frame.sessionId}); return; }
@@ -1017,7 +1059,7 @@ page.mOnActivate = function (activeDevice, activeMapping) {
 page.mOnDeactivate = function (activeDevice, activeMapping) {
     var name;
     for (name in runtime.directRoots) { if (runtime.directRoots.hasOwnProperty(name)) { runtime.directRoots[name].deactivate(activeMapping); } }
-    runtime.active = false; runtime.device = null; runtime.mapping = null; runtime.sessionId = makeSessionId(); runtime.completed = {}; runtime.revision += 1;
+    runtime.active = false; runtime.device = null; runtime.mapping = null; runtime.sessionId = 0; runtime.completed = {}; runtime.pendingChunks = {}; runtime.revision += 1;
     resetMirror();
     // Queued assignments belong to the ended session and are dropped, never run against another project.
     pendingAssignments = []; runtime.assignments = {}; earlyReports = {};

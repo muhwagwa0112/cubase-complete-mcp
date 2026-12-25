@@ -103,7 +103,7 @@ public static class WavFileValidator
             var body = offset + 8;
             if (id.SequenceEqual("fmt "u8))
             {
-                if (size < 16 || body + 16 > bytes.Length) return Fail("fmt_chunk_truncated");
+                if (size < 16 || body + (long)size > bytes.Length) return Fail("fmt_chunk_truncated");
                 formatTag = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body, 2));
                 channels = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(body + 2, 2));
                 var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(body + 4, 4));
@@ -125,7 +125,9 @@ public static class WavFileValidator
                 dataBytes = size;
                 if (body + (long)size > bytes.Length) return Fail("data_chunk_truncated");
             }
-            offset = body + (int)Math.Min(size + (size & 1), int.MaxValue - body);
+            var advance = (long)size + (size & 1);
+            if (advance < 0 || body + advance > bytes.Length + 1) break;
+            offset = (int)(body + advance);
             if (dataBytes >= 0 && formatTag != 0) break;
         }
         if (formatTag == 0) return Fail("fmt_chunk_missing");
@@ -139,10 +141,103 @@ public static class WavFileValidator
         return new WavValidation(true, null, channels, rate, bits, dataBytes, duration, format);
     }
 
-    /// <summary>Checks the required profile and the requested length (tolerance: max(20 ms, stated host latency)).</summary>
-    public static WavValidation Validate(ReadOnlySpan<byte> bytes, double expectedSeconds, double hostLatencySeconds = 0)
+    /// <summary>Streams RIFF/WAVE headers without loading sample data into RAM, supporting valid 2-4 GB WAVs.</summary>
+    public static WavValidation ReadFile(string path)
     {
-        var read = Read(bytes);
+        static WavValidation Fail(string error) => new(false, error, 0, 0, 0, 0, 0, "unknown");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var fileLength = stream.Length;
+        if (fileLength < 12) return Fail("not_riff_wave");
+        Span<byte> header = stackalloc byte[12];
+        if (!ReadExact(stream, header) || !header[..4].SequenceEqual("RIFF"u8) || !header.Slice(8, 4).SequenceEqual("WAVE"u8))
+            return Fail("not_riff_wave");
+        var riffSize = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(4, 4));
+        if ((long)riffSize + 8 != fileLength) return Fail("riff_size_mismatch");
+
+        Span<byte> chunkHeader = stackalloc byte[8];
+        Span<byte> fmtBuffer = stackalloc byte[40];
+        long offset = 12;
+        int channels = 0, rate = 0, bits = 0, blockAlign = 0;
+        uint byteRate = 0;
+        ushort formatTag = 0;
+        long dataBytes = -1;
+        var format = "unknown";
+        while (offset + 8 <= fileLength)
+        {
+            stream.Position = offset;
+            if (!ReadExact(stream, chunkHeader)) break;
+            var id = chunkHeader[..4];
+            var size = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(4, 4));
+            var body = offset + 8;
+            if (id.SequenceEqual("fmt "u8))
+            {
+                if (size < 16 || body + (long)size > fileLength) return Fail("fmt_chunk_truncated");
+                var toRead = (int)Math.Min(size, 40u);
+                if (body + toRead > fileLength || !ReadExact(stream, fmtBuffer[..toRead])) return Fail("fmt_chunk_truncated");
+                formatTag = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuffer.Slice(0, 2));
+                channels = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuffer.Slice(2, 2));
+                var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(fmtBuffer.Slice(4, 4));
+                if (sampleRate > int.MaxValue) return Fail("invalid_block_align_or_rate");
+                rate = (int)sampleRate;
+                byteRate = BinaryPrimitives.ReadUInt32LittleEndian(fmtBuffer.Slice(8, 4));
+                blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuffer.Slice(12, 2));
+                bits = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuffer.Slice(14, 2));
+                format = formatTag switch { 1 => "pcm", 3 => "ieee_float", 0xFFFE => "extensible", _ => $"tag_{formatTag}" };
+                if (formatTag == 0xFFFE && toRead >= 40)
+                {
+                    var subFormat = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuffer.Slice(24, 2));
+                    format = subFormat == 1 ? "pcm" : subFormat == 3 ? "ieee_float" : $"extensible_{subFormat}";
+                }
+            }
+            else if (id.SequenceEqual("data"u8))
+            {
+                dataBytes = size;
+                if (body + (long)size > fileLength) return Fail("data_chunk_truncated");
+            }
+            var advance = (long)size + (size & 1);
+            if (advance < 0 || body + advance > fileLength + 1) break;
+            offset = body + advance;
+            if (dataBytes >= 0 && formatTag != 0) break;
+        }
+        return FinishValidation(formatTag, dataBytes, channels, rate, bits, blockAlign, byteRate, format);
+    }
+
+    public static WavValidation ValidateFile(string path, double expectedSeconds, double hostLatencySeconds = 0) =>
+        ValidateProfile(ReadFile(path), expectedSeconds, hostLatencySeconds);
+
+    private static bool ReadExact(Stream stream, Span<byte> buffer)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = stream.Read(buffer[total..]);
+            if (read == 0) return false;
+            total += read;
+        }
+        return true;
+    }
+
+    private static WavValidation FinishValidation(ushort formatTag, long dataBytes, int channels, int rate, int bits,
+        int blockAlign, uint byteRate, string format)
+    {
+        static WavValidation Fail(string error) => new(false, error, 0, 0, 0, 0, 0, "unknown");
+        if (formatTag == 0) return Fail("fmt_chunk_missing");
+        if (dataBytes < 0) return Fail("data_chunk_missing");
+        if (blockAlign <= 0 || rate <= 0) return Fail("invalid_block_align_or_rate");
+        if (channels <= 0 || bits <= 0 || (long)blockAlign * 8 != (long)channels * bits)
+            return Fail("block_align_mismatch");
+        if ((long)byteRate != (long)rate * blockAlign) return Fail("byte_rate_mismatch");
+        if (dataBytes % blockAlign != 0) return Fail("data_not_frame_aligned");
+        var duration = dataBytes / (double)blockAlign / rate;
+        return new WavValidation(true, null, channels, rate, bits, dataBytes, duration, format);
+    }
+
+    /// <summary>Checks the required profile and the requested length (tolerance: max(20 ms, stated host latency)).</summary>
+    public static WavValidation Validate(ReadOnlySpan<byte> bytes, double expectedSeconds, double hostLatencySeconds = 0) =>
+        ValidateProfile(Read(bytes), expectedSeconds, hostLatencySeconds);
+
+    private static WavValidation ValidateProfile(WavValidation read, double expectedSeconds, double hostLatencySeconds)
+    {
         if (!read.Valid) return read;
         string? error = null;
         if (read.Format != "pcm") error = "format_not_pcm";
@@ -195,12 +290,26 @@ public static class MidiImportCausality
     {
         var tag = VerificationTag(operationId);
         var conductor = IsConductor(document, 0);
-        var tracks = new List<ImportTrackExpectation>();
-        for (var index = conductor ? 1 : 0; index < document.Tracks.Count; index++)
+        var startIndex = conductor ? 1 : 0;
+        var baseNames = new List<(int Index, MidiCompositionTrack Track, string BaseName)>();
+        var nameTotals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var index = startIndex; index < document.Tracks.Count; index++)
         {
             var track = document.Tracks[index];
             var baseName = string.IsNullOrWhiteSpace(track.Name) ? $"Track {index + 1}" : track.Name.Trim();
-            tracks.Add(new ImportTrackExpectation(index, track.Name, $"{baseName} [{tag}]", track.Channel,
+            baseNames.Add((index, track, baseName));
+            nameTotals[baseName] = nameTotals.GetValueOrDefault(baseName) + 1;
+        }
+        var seenCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var tracks = new List<ImportTrackExpectation>();
+        foreach (var (index, track, baseName) in baseNames)
+        {
+            var occurrence = seenCounts.GetValueOrDefault(baseName) + 1;
+            seenCounts[baseName] = occurrence;
+            var importedName = nameTotals[baseName] > 1
+                ? $"{baseName} [{tag}-{occurrence}]"
+                : $"{baseName} [{tag}]";
+            tracks.Add(new ImportTrackExpectation(index, track.Name, importedName, track.Channel,
                 track.Events.Count + track.Parts.Sum(part => part.Events.Count)));
         }
         var reason = document.Tracks.Count < 2 ? "single_track_file_has_no_conductor"

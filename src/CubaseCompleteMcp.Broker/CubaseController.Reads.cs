@@ -242,9 +242,18 @@ public sealed partial class CubaseController
         }
         var identity = resolved.Value.Identity;
         if (identity.Kind == TargetKinds.SelectedTrack)
+        {
+            if (args["parameter_tag"] is not null || args["object_id"] is not null)
+                throw new PlanException(ErrorCodes.TargetContextUnsafe,
+                    "The selected track is not visible in the VST Mixer bank, so a parameter_tag/object_id read cannot be bound to it.");
             return await DriverReadAsync(request, "mixer.get", new JsonObject(), cancellationToken).ConfigureAwait(false);
+        }
         var read = TargetArguments(identity);
-        if (args["parameter_tag"] is { } tag) read["parameter_tag"] = tag.DeepClone();
+        if (args["parameter_tag"] is { } tag)
+        {
+            read["parameter_tag"] = tag.DeepClone();
+            if (args["object_id"] is { } objectId) read["object_id"] = objectId.DeepClone();
+        }
         else read["parameter"] = args["parameter"]?.DeepClone() ?? "volume";
         var response = await DriverReadAsync(request, "mixer.get", read, cancellationToken).ConfigureAwait(false);
         if (response.Data is JsonObject data) data["target_handle"] = resolved.Value.Handle.Handle;
@@ -269,10 +278,12 @@ public sealed partial class CubaseController
         var args = operation.Arguments;
         if (operation.Action == "inspect_slot")
         {
+            var objectId = ReadLong(args["object_id"])
+                ?? throw new PlanException(ErrorCodes.InvalidArgument, "object_id of the plug-in slot is required.");
             var resolved = await ResolveSelectorAsync(args, session, true, cancellationToken).ConfigureAwait(false);
             var read = TargetArguments(resolved!.Value.Identity);
             read["action"] = "inspect_slot";
-            read["object_id"] = args["object_id"]?.DeepClone();
+            read["object_id"] = objectId;
             return await DriverReadAsync(request, "plugin.get", read, cancellationToken).ConfigureAwait(false);
         }
         // A target (handle, bank slot or pinned selection) narrows the snapshot to that channel's subtree; object_id alone
@@ -320,7 +331,10 @@ public sealed partial class CubaseController
 
     private BrokerResponse OperationStatus(BrokerRequest request, JsonObject args, string session)
     {
-        var id = args["operation_id"]?.GetValue<string>() ?? throw new PlanException(ErrorCodes.InvalidArgument, "operation_id is required.");
+        var id = args["operation_id"]?.GetValue<string>()
+            ?? request.Arguments?["operation_id"]?.GetValue<string>()
+            ?? request.OperationId
+            ?? throw new PlanException(ErrorCodes.InvalidArgument, "operation_id is required.");
         var entry = _journal.Get(session, id);
         if (entry is null)
             return NotStarted(request, "OPERATION_NOT_FOUND", "No operation with this operation_id is recorded for this client session.");
@@ -522,9 +536,8 @@ public sealed partial class CubaseController
     }
 
     private bool IsReleaseMismatch(BrokerRequest request) =>
-        !string.IsNullOrWhiteSpace(request.ClientReleaseId)
-        && !string.IsNullOrWhiteSpace(_buildIdentity.ReleaseId)
-        && !request.ClientReleaseId.Equals(_buildIdentity.ReleaseId, StringComparison.Ordinal);
+        (!string.IsNullOrWhiteSpace(request.ClientReleaseId) || !string.IsNullOrWhiteSpace(_buildIdentity.ReleaseId))
+        && !string.Equals(request.ClientReleaseId ?? string.Empty, _buildIdentity.ReleaseId ?? string.Empty, StringComparison.Ordinal);
 
     private static JsonObject SectionCounts(int totalBeforeLimit, int returned) => new()
     {
@@ -538,7 +551,7 @@ public sealed partial class CubaseController
         new("status", "Cubase and bridge status", "system", "broker+winmm", RiskLevel.None, "implemented", [], true),
         new("commands", "Generated Key Command catalog (bindings exist; effects are not verified)", "commands", "midi_remote", RiskLevel.Confirm, "command_backed", ["CompleteBridge contract 2 active"], false),
         new("transport", "Play/stop/record, cycle, metronome, tempo, positions with explicit time_format; observed postconditions", "transport", "midi_remote", RiskLevel.Low, "mock_validated", ["CompleteBridge online", "State reported in this driver session"], false),
-        new("track", "64-slot mixer bank listing with target handles; guarded selected-track commands; create/rename workflows", "track", "midi_remote+command+ui", RiskLevel.Low, "mock_validated", ["Project open"], false),
+        new("track", "VST Mixer channel listing (up to 256 channels) with target handles; guarded selected-track commands; create/rename workflows", "track", "midi_remote+command+ui", RiskLevel.Low, "mock_validated", ["Project open"], false),
         new("mixer", "Target-handle parameter reads and writes with fresh read-back", "mixer", "midi_remote", RiskLevel.Low, "mock_validated", ["Project open", "MIDI Remote API 1.2 DirectAccess"], false),
         new("plugin", "Plug-in slot inspection and parameters; installed catalog, slot assignment and UID read-back through MIDI Remote API 1.3", "plugin", "midi_remote", RiskLevel.Confirm, "mock_validated", ["MIDI Remote API 1.3"], false),
         new("direct", "Target-bound DirectAccess reads and writes", "direct", "midi_remote", RiskLevel.Low, "mock_validated", ["MIDI Remote API 1.2+"], false),

@@ -80,7 +80,9 @@ public static class OperationPlanner
         if (!Families.TryGetValue(family, out var shape))
             throw new PlanException("UNKNOWN_OPERATION", $"Unknown broker operation '{operation}'.");
         var args = arguments?.DeepClone().AsObject() ?? new JsonObject();
+        var diagnosticsOperationId = family == "diagnostics" ? args["operation_id"]?.DeepClone() : null;
         foreach (var key in CanonicalJson.ControlFields) args.Remove(key);
+        if (diagnosticsOperationId is not null) args["operation_id"] = diagnosticsOperationId;
         var action = args["action"]?.GetValue<string>()?.Trim().ToLowerInvariant();
         if (family == "batch") action = args["resume_operation_id"] is not null && args["operations"] is null ? "resume_plan" : "run";
         if (string.IsNullOrEmpty(action)) action = shape.Default;

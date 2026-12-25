@@ -80,7 +80,7 @@ public sealed partial class CubaseController
         if (arguments["bank_index"] is { } bankNode)
         {
             var bankIndex = ReadInt(bankNode) ?? throw new PlanException(ErrorCodes.InvalidArgument, "bank_index must be an integer.");
-            if (bankIndex is < 0 or > 63) throw new PlanException(ErrorCodes.InvalidArgument, "bank_index must be between 0 and 63.");
+            if (bankIndex is < 0 or > 255) throw new PlanException(ErrorCodes.InvalidArgument, "bank_index must be between 0 and 255.");
             var channel = (await ReadChannelsAsync(cancellationToken).ConfigureAwait(false))
                 .FirstOrDefault(node => ReadInt(node?["bank_index"]) == bankIndex)
                 ?? throw new PlanException(ErrorCodes.StaleTarget, $"No mixer channel is present at bank_index {bankIndex}.");
@@ -118,7 +118,12 @@ public sealed partial class CubaseController
     private static bool IsSelectionDependent(KeyCommandDescriptor command) =>
         command.Name.Contains("Selected", StringComparison.OrdinalIgnoreCase)
         || (command.Category.Equals("Project", StringComparison.OrdinalIgnoreCase)
-            && command.Name.Contains("Track", StringComparison.OrdinalIgnoreCase));
+            && command.Name.Contains("Track", StringComparison.OrdinalIgnoreCase))
+        || (command.Category.Equals("Audio", StringComparison.OrdinalIgnoreCase)
+            && command.Name.Equals("Disable/Enable Track", StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasExplicitSelector(JsonObject args) =>
+        args.ContainsKey("target_handle") || args.ContainsKey("bank_index") || args.ContainsKey("target_scope");
 
     private async Task<HostPlan> BuildPlanAsync(NormalizedOperation operation, string session, string operationId,
         CancellationToken cancellationToken)
@@ -144,7 +149,7 @@ public sealed partial class CubaseController
             case "command":
                 plan.Command = CommandLookup(args) ?? throw new PlanException(ErrorCodes.CommandNotFound, "Supply a valid command id or an exact category and name.");
                 plan.Targets["command"] = plan.Command.Id;
-                if (IsSelectionDependent(plan.Command))
+                if (IsSelectionDependent(plan.Command) || HasExplicitSelector(args))
                 {
                     var resolved = await ResolveSelectorAsync(args, session, true, cancellationToken).ConfigureAwait(false);
                     await PinSelectedAsync(plan, resolved!.Value, cancellationToken).ConfigureAwait(false);
@@ -157,6 +162,7 @@ public sealed partial class CubaseController
                 await PlanMidiImportAsync(plan, operation, session, operationId, cancellationToken).ConfigureAwait(false);
                 break;
             case "ui.invoke":
+                ValidateUiInvokePlan(operation.Action, args);
                 plan.Targets["snapshot_id"] = args["snapshot_id"]?.DeepClone();
                 plan.Targets["element_token"] = args["element_token"]?.DeepClone();
                 break;
@@ -217,12 +223,33 @@ public sealed partial class CubaseController
             throw new PlanException(ErrorCodes.InvalidArgument, "parameter (volume, pan, mute, solo, monitor, record_enable) or parameter_tag is required.");
         if (operation.Family == "direct" && (args["object_id"] is null || args["parameter_tag"] is null))
             throw new PlanException(ErrorCodes.InvalidArgument, "object_id and parameter_tag are required for direct writes.");
-        if (plan.Target.Kind == TargetKinds.SelectedTrack && operation.Family == "mixer" && args["parameter_tag"] is not null)
-            throw new PlanException(ErrorCodes.TargetContextUnsafe,
-                "The selected track is not visible in the 64-channel mixer bank, so a parameter_tag write cannot be bound to it. Use a named parameter or show the channel in the MixConsole.");
-        var values = new[] { "value", "process_value", "plain_value", "display_value" }.Count(args.ContainsKey);
-        if (values != 1) throw new PlanException(ErrorCodes.InvalidArgument, "Supply exactly one of value, process_value, plain_value or display_value.");
-        foreach (var key in new[] { "value", "process_value", "plain_value" })
+        if (plan.Target.Kind == TargetKinds.SelectedTrack && operation.Family == "mixer")
+        {
+            if (args["parameter_tag"] is not null || args["object_id"] is not null)
+                throw new PlanException(ErrorCodes.TargetContextUnsafe,
+                    "The selected track is not visible in the VST Mixer bank, so a parameter_tag/object_id write cannot be bound to it. Use a named parameter or show the channel in the MixConsole.");
+            if (args.ContainsKey("plain_value") || args.ContainsKey("display_value"))
+                throw new PlanException(ErrorCodes.InvalidArgument,
+                    "Selected-track fallback writes accept only value or process_value.");
+        }
+        if (operation.Family == "direct" && args.ContainsKey("value"))
+            throw new PlanException(ErrorCodes.InvalidArgument,
+                "direct.set accepts process_value, plain_value, or display_value (not value).");
+        ValidateSingleParameterValue(args, allowGenericValue: operation.Family == "mixer");
+    }
+
+    private static void ValidateSingleParameterValue(JsonObject args, bool allowGenericValue)
+    {
+        var keys = allowGenericValue
+            ? new[] { "value", "process_value", "plain_value", "display_value" }
+            : new[] { "process_value", "plain_value", "display_value" };
+        var values = keys.Count(args.ContainsKey);
+        if (values != 1)
+            throw new PlanException(ErrorCodes.InvalidArgument,
+                allowGenericValue
+                    ? "Supply exactly one of value, process_value, plain_value or display_value."
+                    : "Supply exactly one of process_value, plain_value or display_value.");
+        foreach (var key in keys.Where(k => k != "display_value"))
             if (args[key] is { } node && ReadDouble(node) is { } number && !double.IsFinite(number))
                 throw new PlanException(ErrorCodes.InvalidArgument, $"{key} must be finite.");
     }
@@ -243,6 +270,7 @@ public sealed partial class CubaseController
         if (operation.Action == "set_parameter")
         {
             if (args["parameter_tag"] is null) throw new PlanException(ErrorCodes.InvalidArgument, "parameter_tag is required.");
+            ValidateSingleParameterValue(args, allowGenericValue: false);
             return;
         }
         var uid = args["plugin_uid"]?.GetValue<string>();
@@ -347,7 +375,7 @@ public sealed partial class CubaseController
                 break;
             case "save":
                 var savePath = WorkflowPathPolicy.RequireAbsolute(args["path"]?.GetValue<string>(), ".cpr", mustExist: true);
-                if (!title.Contains(Path.GetFileNameWithoutExtension(savePath), StringComparison.OrdinalIgnoreCase))
+                if (!ProjectTitleMatchesFile(title, savePath))
                     throw new PlanException(ErrorCodes.TargetChanged,
                         $"The open project '{title}' does not match {Path.GetFileName(savePath)}; save refuses to write another project's file.");
                 plan.File = FileIdentity.Capture(savePath);
@@ -413,5 +441,68 @@ public sealed partial class CubaseController
         plan.Impact = (active ? "Stop Cubase transport, then import " : "Import ")
             + $"{plan.Import.Tracks.Count} new MIDI track(s) named with the verification tag [{plan.Import.VerificationTag}] into the open project.";
         if (active) plan.Risk = RiskLevel.Confirm;
+    }
+
+    public static bool ProjectTitleMatchesFile(string title, string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return false;
+        var expectedName = Path.GetFileNameWithoutExtension(filePath);
+        if (string.IsNullOrWhiteSpace(expectedName)) return false;
+        const string projectMarker = " Project - ";
+        var markerIndex = title.IndexOf(projectMarker, StringComparison.OrdinalIgnoreCase);
+        if (markerIndex >= 0)
+        {
+            var projectName = title[(markerIndex + projectMarker.Length)..].Trim();
+            return string.Equals(projectName, expectedName, StringComparison.OrdinalIgnoreCase);
+        }
+        var separatorIndex = title.IndexOf(" - ", StringComparison.Ordinal);
+        if (separatorIndex >= 0)
+        {
+            var projectName = title[(separatorIndex + 3)..].Trim();
+            return string.Equals(projectName, expectedName, StringComparison.OrdinalIgnoreCase);
+        }
+        return string.Equals(title.Trim(), expectedName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryReadString(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static void ValidateUiInvokePlan(string action, JsonObject args)
+    {
+        if (args["element_token"] is not null && TryReadString(args["element_token"]) is null)
+            throw new PlanException(ErrorCodes.InvalidArgument, "element_token must be a string.");
+        if (args["snapshot_id"] is not null && TryReadString(args["snapshot_id"]) is null)
+            throw new PlanException(ErrorCodes.InvalidArgument, "snapshot_id must be a string.");
+        var hasToken = !string.IsNullOrWhiteSpace(TryReadString(args["element_token"]));
+        var hasSnapshot = !string.IsNullOrWhiteSpace(TryReadString(args["snapshot_id"]));
+        if (!hasToken && !hasSnapshot)
+            throw new PlanException(ErrorCodes.InvalidArgument, "element_token or snapshot_id is required.");
+        if (hasToken)
+        {
+            if (action is not ("invoke" or "toggle" or "select" or "expand" or "collapse" or "set_value" or "focus" or "click"))
+                throw new PlanException(ErrorCodes.InvalidArgument,
+                    $"UI action '{action}' requires a snapshot_id rather than an element_token.");
+            if (action == "set_value" && args["value"] is not null && TryReadString(args["value"]) is null)
+                throw new PlanException(ErrorCodes.InvalidArgument, "UI action 'set_value' requires a string value.");
+            return;
+        }
+        if (action is not ("click" or "double_click" or "right_click" or "drag" or "scroll" or "key" or "text"))
+            throw new PlanException(ErrorCodes.InvalidArgument,
+                $"UI action '{action}' requires an element_token rather than a snapshot_id.");
+        if (action is "click" or "double_click" or "right_click" or "drag" or "scroll")
+        {
+            if (ReadDouble(args["x"]) is not { } x || !double.IsFinite(x)
+                || ReadDouble(args["y"]) is not { } y || !double.IsFinite(y))
+                throw new PlanException(ErrorCodes.InvalidArgument, $"UI action '{action}' requires finite x and y coordinates.");
+        }
+        if (action == "scroll" && args["delta"] is not null && (ReadLong(args["delta"]) is not { } delta || delta < int.MinValue || delta > int.MaxValue))
+            throw new PlanException(ErrorCodes.InvalidArgument, "UI action 'scroll' requires an integer delta.");
+        if (action == "drag" && (ReadDouble(args["x2"]) is not { } x2 || !double.IsFinite(x2)
+            || ReadDouble(args["y2"]) is not { } y2 || !double.IsFinite(y2)))
+            throw new PlanException(ErrorCodes.InvalidArgument, "UI action 'drag' requires finite x2 and y2 coordinates.");
+        if (action == "key" && string.IsNullOrWhiteSpace(TryReadString(args["key"])))
+            throw new PlanException(ErrorCodes.InvalidArgument, "UI action 'key' requires a non-empty string key.");
+        if (action == "text" && TryReadString(args["value"]) is null)
+            throw new PlanException(ErrorCodes.InvalidArgument, "UI action 'text' requires a string value.");
     }
 }

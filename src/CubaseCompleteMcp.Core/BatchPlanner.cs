@@ -176,7 +176,8 @@ public static class BatchOutcomeReducer
             status = !priorApplied && failing?.Status is ResultStatus.Offline or ResultStatus.Unsupported
                 ? failing.Status : ResultStatus.Error;
         }
-        else if (stopReason == "timeout" && priorApplied) { status = ResultStatus.Unverified; outcome = "partially_applied"; }
+        else if (stopReason is "timeout" or "cancelled" && priorApplied) { status = ResultStatus.Unverified; outcome = "partially_applied"; }
+        else if (stopReason == "cancelled") { status = ResultStatus.Error; outcome = "failed"; }
         else if (verified == requested) { status = ResultStatus.Ok; outcome = "verified"; }
         else { status = ResultStatus.Unverified; outcome = "unverified"; }
 

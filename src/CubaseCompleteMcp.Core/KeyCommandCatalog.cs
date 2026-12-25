@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace CubaseCompleteMcp.Core;
@@ -30,19 +31,48 @@ public sealed class KeyCommandCatalog
         }
 
         using var stream = File.OpenRead(path);
-        var document = XDocument.Load(stream, LoadOptions.None);
-        var categories = document.Root?
-            .Elements("list")
-            .SingleOrDefault(element => (string?)element.Attribute("name") == "Categories")
-            ?? throw new InvalidDataException("Key Commands.xml does not contain the Categories list.");
+        XDocument document;
+        try
+        {
+            document = XDocument.Load(stream, LoadOptions.None);
+        }
+        catch (XmlException error)
+        {
+            throw new InvalidDataException($"Key Commands.xml is not valid XML: {error.Message}", error);
+        }
+
+        XElement? categories;
+        try
+        {
+            categories = document.Root?
+                .Elements("list")
+                .SingleOrDefault(element => (string?)element.Attribute("name") == "Categories");
+        }
+        catch (InvalidOperationException error)
+        {
+            throw new InvalidDataException("Key Commands.xml contains duplicate Categories lists.", error);
+        }
+
+        if (categories is null)
+        {
+            throw new InvalidDataException("Key Commands.xml does not contain the Categories list.");
+        }
 
         var output = new List<KeyCommandDescriptor>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var categoryNode in categories.Elements("item"))
         {
             var category = ReadNamedString(categoryNode, "Name");
-            var commandList = categoryNode.Elements("list")
-                .SingleOrDefault(element => (string?)element.Attribute("name") == "Commands");
+            XElement? commandList;
+            try
+            {
+                commandList = categoryNode.Elements("list")
+                    .SingleOrDefault(element => (string?)element.Attribute("name") == "Commands");
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new InvalidDataException($"Key Commands.xml contains duplicate Commands lists in category '{category}'.", error);
+            }
             if (string.IsNullOrWhiteSpace(category) || commandList is null)
             {
                 continue;
@@ -106,8 +136,18 @@ public sealed class KeyCommandCatalog
 
     private static string Qualified(string category, string name) => category + "\0" + name;
 
-    private static string? ReadNamedString(XElement parent, string name) => parent.Elements("string")
-        .SingleOrDefault(element => (string?)element.Attribute("name") == name)?
-        .Attribute("value")?.Value;
+    private static string? ReadNamedString(XElement parent, string name)
+    {
+        try
+        {
+            return parent.Elements("string")
+                .SingleOrDefault(element => (string?)element.Attribute("name") == name)?
+                .Attribute("value")?.Value;
+        }
+        catch (InvalidOperationException error)
+        {
+            throw new InvalidDataException($"Key Commands.xml contains duplicate '{name}' elements.", error);
+        }
+    }
 }
 

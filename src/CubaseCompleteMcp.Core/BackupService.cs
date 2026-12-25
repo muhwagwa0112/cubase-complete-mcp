@@ -24,7 +24,12 @@ public sealed class BackupService
             safeLabel = "manual";
         }
 
-        var root = Path.Combine(paths.BackupsRoot, $"{DateTimeOffset.Now:yyyyMMdd-HHmmss}-{safeLabel}");
+        var baseRoot = Path.Combine(paths.BackupsRoot, $"{DateTimeOffset.Now:yyyyMMdd-HHmmss}-{safeLabel}");
+        var root = baseRoot;
+        for (var suffix = 1; Directory.Exists(root); suffix++)
+        {
+            root = $"{baseRoot}-{suffix}";
+        }
         Directory.CreateDirectory(root);
         var preferencesFolder = PreferencesFolderName(paths.CubasePreferences);
         var legacyRoot = Path.GetFullPath(Path.Combine(paths.LocalDriverRoot, "FIGStudio"));
@@ -47,7 +52,7 @@ public sealed class BackupService
             {
                 path = Path.GetRelativePath(root, path).Replace('\\', '/'),
                 bytes = new FileInfo(path).Length,
-                sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant()
+                sha256 = HashFile(path)
             })
             .OrderBy(item => item.path, StringComparer.Ordinal)
             .ToArray();
@@ -85,26 +90,35 @@ public sealed class BackupService
 
         using var manifestDocument = ValidateManifest(backupRoot, manifest);
         if (!manifestDocument.RootElement.TryGetProperty("schema_version", out var schemaVersion)
-            || schemaVersion.GetInt32() < 2
-            || !manifestDocument.RootElement.TryGetProperty("components", out var components))
+            || schemaVersion.ValueKind != JsonValueKind.Number
+            || !schemaVersion.TryGetInt32(out var version)
+            || version < 2
+            || !manifestDocument.RootElement.TryGetProperty("components", out var components)
+            || components.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidDataException("Backup schema v2 with component presence metadata is required for an exact restore.");
         }
 
         var preferencesFolder = ResolvePreferencesBackupFolder(backupRoot, manifestDocument.RootElement, paths.CubasePreferences);
+        var plan = new (string Source, string Destination, bool Existed)[]
+        {
+            (Path.Combine(backupRoot, preferencesFolder), paths.CubasePreferences, ReadComponentFlag(components, "cubase_preferences")),
+            (Path.Combine(backupRoot, "MIDI Remote", "Local", "FIGStudio"), Path.Combine(paths.LocalDriverRoot, "FIGStudio"), ReadComponentFlag(components, "legacy_driver")),
+            (Path.Combine(backupRoot, "MIDI Remote", "Local", CubaseConstants.DeviceVendor, CubaseConstants.DeviceName), paths.ActiveDriverDirectory, ReadComponentFlag(components, "complete_driver")),
+            (Path.Combine(backupRoot, "MIDI Remote", "User Settings"), paths.UserSettingsRoot, ReadComponentFlag(components, "user_settings"))
+        };
+        foreach (var (source, destination, existed) in plan)
+        {
+            EnsureKnownRestoreTarget(Path.GetFullPath(destination));
+            if (existed && !Directory.Exists(source))
+                throw new InvalidDataException($"Backup component is missing: {source}");
+        }
         if (_isCubaseRunning())
         {
             throw new InvalidOperationException("Close Cubase before restoring its preferences or MIDI Remote scripts.");
         }
 
-        RestoreComponent(Path.Combine(backupRoot, preferencesFolder), paths.CubasePreferences,
-            components.GetProperty("cubase_preferences").GetBoolean());
-        RestoreComponent(Path.Combine(backupRoot, "MIDI Remote", "Local", "FIGStudio"),
-            Path.Combine(paths.LocalDriverRoot, "FIGStudio"), components.GetProperty("legacy_driver").GetBoolean());
-        RestoreComponent(Path.Combine(backupRoot, "MIDI Remote", "Local", CubaseConstants.DeviceVendor, CubaseConstants.DeviceName),
-            paths.ActiveDriverDirectory, components.GetProperty("complete_driver").GetBoolean());
-        RestoreComponent(Path.Combine(backupRoot, "MIDI Remote", "User Settings"), paths.UserSettingsRoot,
-            components.GetProperty("user_settings").GetBoolean());
+        RestoreComponentsAtomically(plan);
     }
 
     public void InstallActiveDriver(string sourceDirectory)
@@ -127,6 +141,7 @@ public sealed class BackupService
 
     private static string ResolvePreferencesBackupFolder(string backupRoot, JsonElement manifest, string destinationPreferences)
     {
+        var preferred = PreferencesFolderName(destinationPreferences);
         if (manifest.TryGetProperty("cubase_preferences_folder", out var stored))
         {
             if (stored.ValueKind != JsonValueKind.String)
@@ -135,12 +150,15 @@ public sealed class BackupService
             if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || Path.IsPathRooted(name)
                 || Path.GetFileName(name) != name)
                 throw new InvalidDataException("Backup manifest has an invalid cubase_preferences_folder.");
+            if (!string.Equals(name, preferred, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(
+                    $"Backup targets preferences folder '{name}', which does not match active target '{preferred}'. " +
+                    $"Set {CubaseInstallationResolver.VersionEnvironmentVariable} to restore into the matching version.");
             return name;
         }
 
         // Backups made before version-neutral paths stored the selected preferences under a version-named directory
         // without a manifest field. Prefer that exact name, then the numerically newest such directory.
-        var preferred = PreferencesFolderName(destinationPreferences);
         var candidates = new List<CubaseVersionInfo>();
         foreach (var directory in Directory.EnumerateDirectories(backupRoot, "*", SearchOption.TopDirectoryOnly))
         {
@@ -158,6 +176,8 @@ public sealed class BackupService
     {
         root = Path.GetFullPath(root);
         manifestPath = Path.GetFullPath(manifestPath);
+        RejectReparse(root, root);
+        RejectReparse(root, manifestPath);
         var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
         try
         {
@@ -176,8 +196,9 @@ public sealed class BackupService
                     throw new InvalidDataException("Backup manifest must not list itself.");
                 if (!candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) || !File.Exists(candidate))
                     throw new InvalidDataException($"Backup file is missing or escapes the backup root: {relative}");
+                RejectReparse(root, candidate);
                 var expected = item.GetProperty("sha256").GetString() ?? throw new InvalidDataException("Manifest hash is null.");
-                var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate))).ToLowerInvariant();
+                var actual = HashFile(candidate);
                 if (!CryptographicOperations.FixedTimeEquals(System.Text.Encoding.ASCII.GetBytes(actual),
                         System.Text.Encoding.ASCII.GetBytes(expected.ToLowerInvariant())))
                     throw new InvalidDataException($"Backup hash mismatch: {relative}");
@@ -199,28 +220,91 @@ public sealed class BackupService
         }
     }
 
-    private void RestoreComponent(string source, string destination, bool existed)
+    private static bool ReadComponentFlag(JsonElement components, string name)
     {
-        destination = Path.GetFullPath(destination);
-        EnsureKnownRestoreTarget(destination);
-        var displaced = destination + ".cbmcp-restore-" + Guid.NewGuid().ToString("N");
-        if (Directory.Exists(destination)) Directory.Move(destination, displaced);
-        try
+        if (!components.TryGetProperty(name, out var value) || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidDataException($"Backup manifest components.{name} is missing or not a boolean.");
+        return value.GetBoolean();
+    }
+
+    private static string HashFile(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    private static void RejectReparse(string root, string path)
+    {
+        var current = File.Exists(path) ? (FileSystemInfo)new FileInfo(path) : new DirectoryInfo(path);
+        var normalizedRoot = root.TrimEnd('\\', '/');
+        while (current is not null)
         {
-            if (existed)
-            {
-                if (!Directory.Exists(source)) throw new InvalidDataException($"Backup component is missing: {source}");
-                CopyDirectory(source, destination, overwrite: false);
-            }
-            if (Directory.Exists(displaced)) Directory.Delete(displaced, true);
-        }
-        catch
-        {
-            if (Directory.Exists(destination)) Directory.Delete(destination, true);
-            if (Directory.Exists(displaced)) Directory.Move(displaced, destination);
-            throw;
+            if (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException($"Backup paths must not be symbolic links or reparse points: {current.FullName}");
+            if (string.Equals(current.FullName.TrimEnd('\\', '/'), normalizedRoot, StringComparison.OrdinalIgnoreCase)) break;
+            current = current is FileInfo file ? file.Directory : ((DirectoryInfo)current).Parent;
         }
     }
+
+    private void RestoreComponentsAtomically(IReadOnlyList<(string Source, string Destination, bool Existed)> components)
+    {
+        var displaced = new List<(string Destination, string? DisplacedPath)>(components.Count);
+        try
+        {
+            foreach (var (source, rawDestination, existed) in components)
+            {
+                var destination = Path.GetFullPath(rawDestination);
+                EnsureKnownRestoreTarget(destination);
+                string? displacedPath = null;
+                if (Directory.Exists(destination))
+                {
+                    displacedPath = destination + ".cbmcp-restore-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(destination, displacedPath);
+                }
+                displaced.Add((destination, displacedPath));
+                if (existed)
+                {
+                    if (!Directory.Exists(source)) throw new InvalidDataException($"Backup component is missing: {source}");
+                    CopyDirectory(source, destination, overwrite: false);
+                }
+            }
+        }
+        catch (Exception originalError)
+        {
+            var rollbackErrors = new List<Exception>();
+            for (var index = displaced.Count - 1; index >= 0; index--)
+            {
+                var (destination, displacedPath) = displaced[index];
+                try
+                {
+                    if (Directory.Exists(destination)) Directory.Delete(destination, true);
+                    if (displacedPath is not null && Directory.Exists(displacedPath)) Directory.Move(displacedPath, destination);
+                }
+                catch (Exception rollbackError)
+                {
+                    rollbackErrors.Add(rollbackError);
+                }
+            }
+            if (rollbackErrors.Count > 0)
+            {
+                rollbackErrors.Insert(0, originalError);
+                throw new AggregateException("Restore failed and one or more rollback steps could not complete.", rollbackErrors);
+            }
+            throw;
+        }
+
+        // Post-commit cleanup runs outside the rollback try/catch: once all components are restored,
+        // a locked displaced directory must never trigger rollback or wipe the newly restored target.
+        foreach (var (_, displacedPath) in displaced)
+        {
+            if (displacedPath is null || !Directory.Exists(displacedPath)) continue;
+            try { Directory.Delete(displacedPath, true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private void RestoreComponent(string source, string destination, bool existed) =>
+        RestoreComponentsAtomically([(source, destination, existed)]);
 
     private void EnsureKnownRestoreTarget(string target)
     {
@@ -245,13 +329,16 @@ public sealed class BackupService
         }
 
         Directory.CreateDirectory(destination);
+        RejectReparse(source, source);
         foreach (var directory in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
         {
+            RejectReparse(source, directory);
             Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory)));
         }
 
         foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
+            RejectReparse(source, file);
             var target = Path.Combine(destination, Path.GetRelativePath(source, file));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(file, target, overwrite);

@@ -56,7 +56,7 @@ public sealed partial class CubaseController
             {
                 _commands = KeyCommandCatalog.Load(paths.KeyCommandsFile);
             }
-            catch (Exception error) when (error is IOException or InvalidDataException)
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
                 CommandCatalogWarning = error.Message;
             }

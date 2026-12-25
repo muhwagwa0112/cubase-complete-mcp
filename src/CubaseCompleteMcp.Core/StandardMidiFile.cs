@@ -132,7 +132,7 @@ public static class StandardMidiFile
                 var sysex = MidiCompositionService.ParseHex(item.DataHex!);
                 target.Add(new WireEvent(tick, TieMeta, stableSequence++, WithVariablePrefix(0xf0, sysex)));
                 break;
-            case "meta": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(checked((byte)item.MetaType!.Value), MidiCompositionService.ParseHex(item.DataHex!)))); break;
+            case "meta": target.Add(new WireEvent(tick, TieMeta, stableSequence++, Meta(checked((byte)item.MetaType!.Value), MidiCompositionService.ParseHex(item.DataHex ?? string.Empty)))); break;
             default: throw new InvalidDataException($"Unsupported MIDI event type '{item.Type}'.");
         }
     }
@@ -216,8 +216,13 @@ public static class StandardMidiFile
         }
         foreach (var pair in pending)
             while (pair.Value.TryDequeue(out var note))
+            {
+                var duration = Math.Max(1, tick - note.Tick);
+                if (note.Tick + duration > MidiCompositionService.MaximumTick)
+                    throw new InvalidDataException("MIDI note end tick exceeds the supported range.");
                 track.Events.Add(NewEvent("note", note.Tick, note.Sequence, pair.Key.Channel, pair.Key.Note,
-                    note.Velocity, duration: Math.Max(1, tick - note.Tick), releaseVelocity: 0));
+                    note.Velocity, duration: duration, releaseVelocity: 0));
+            }
         track.Events = track.Events.OrderBy(item => item.Tick).ToList();
         foreach (var item in track.Events)
         {
@@ -234,32 +239,44 @@ public static class StandardMidiFile
     {
         var key = (channel, note);
         if (!pending.TryGetValue(key, out var queue) || !queue.TryDequeue(out var start)) return;
+        var duration = Math.Max(1, tick - start.Tick);
+        if (start.Tick + duration > MidiCompositionService.MaximumTick)
+            throw new InvalidDataException("MIDI note end tick exceeds the supported range.");
         track.Events.Add(NewEvent("note", start.Tick, start.Sequence, channel, note, start.Velocity,
-            Math.Max(1, tick - start.Tick), releaseVelocity));
+            duration, releaseVelocity));
         if (queue.Count == 0) pending.Remove(key);
         _ = sequence;
     }
 
     private static void DecodeMeta(MidiCompositionTrack track, long tick, int type, ReadOnlySpan<byte> payload, int sequence)
     {
+        var rawHex = Convert.ToHexString(payload).ToLowerInvariant();
         switch (type)
         {
             case 0x03: track.Name = DecodeText(payload); break;
-            case 0x01: track.Events.Add(NewEvent("text", tick, sequence, text: DecodeText(payload))); break;
-            case 0x05: track.Events.Add(NewEvent("lyric", tick, sequence, text: DecodeText(payload))); break;
-            case 0x06: track.Events.Add(NewEvent("marker", tick, sequence, text: DecodeText(payload))); break;
+            case 0x01 or 0x05 or 0x06:
+                var text = DecodeText(payload);
+                if (text.Length <= 4096)
+                    track.Events.Add(NewEvent(type == 0x01 ? "text" : type == 0x05 ? "lyric" : "marker", tick, sequence, text: text));
+                else
+                    track.Events.Add(NewEvent("meta", tick, sequence, metaType: type, dataHex: rawHex));
+                break;
             case 0x51 when payload.Length == 3:
                 var micros = payload[0] << 16 | payload[1] << 8 | payload[2];
-                if (micros > 0) track.Events.Add(NewEvent("tempo", tick, sequence, bpm: 60_000_000d / micros));
+                var bpm = micros > 0 ? 60_000_000d / micros : 0d;
+                if (micros > 0 && bpm is >= 1 and <= 1000)
+                    track.Events.Add(NewEvent("tempo", tick, sequence, bpm: bpm));
+                else
+                    track.Events.Add(NewEvent("meta", tick, sequence, metaType: type, dataHex: rawHex));
                 break;
-            case 0x58 when payload.Length >= 2 && payload[1] <= 7:
+            case 0x58 when payload.Length >= 2 && payload[0] >= 1 && payload[1] <= 7:
                 track.Events.Add(NewEvent("time_signature", tick, sequence, numerator: payload[0], denominator: 1 << payload[1]));
                 break;
             case 0x59 when payload.Length >= 2 && unchecked((sbyte)payload[0]) is >= -7 and <= 7 && payload[1] <= 1:
                 track.Events.Add(NewEvent("key_signature", tick, sequence, keySharpsFlats: unchecked((sbyte)payload[0]), minor: payload[1] != 0));
                 break;
             default:
-                track.Events.Add(NewEvent("meta", tick, sequence, metaType: type, dataHex: Convert.ToHexString(payload).ToLowerInvariant()));
+                track.Events.Add(NewEvent("meta", tick, sequence, metaType: type, dataHex: rawHex));
                 break;
         }
     }

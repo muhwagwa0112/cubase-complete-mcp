@@ -13,7 +13,8 @@ public sealed class CubaseProcessInspector : IHostProcessProbe
 {
     public CubaseProcessState Inspect()
     {
-        var process = CubaseInstallationResolver.FindLatestRunningProcess();
+        var versionOverride = Environment.GetEnvironmentVariable(CubaseInstallationResolver.VersionEnvironmentVariable);
+        var process = CubaseInstallationResolver.FindLatestRunningProcess(versionOverride);
         if (process is null)
         {
             return new CubaseProcessState(false, null, null, null, IntPtr.Zero, null);
@@ -21,8 +22,7 @@ public sealed class CubaseProcessInspector : IHostProcessProbe
 
         using (process)
         {
-            var version = process.MainModule?.FileVersionInfo.ProductVersion
-                ?? process.MainModule?.FileVersionInfo.FileVersion;
+            var version = CubaseInstallationResolver.TryReadProcessVersion(process);
             var window = FindTopLevelWindow(process.Id);
             return new CubaseProcessState(true, process.Id, version, window.Title, window.Handle,
                 TryReadStartTime(process));

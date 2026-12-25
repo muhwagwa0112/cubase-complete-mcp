@@ -94,27 +94,30 @@ public sealed partial class CubaseController
                 var snapshot = await ReadDriverAsync("transport.get", new JsonObject(), token).ConfigureAwait(false);
                 var state = snapshot["state"] as JsonObject ?? new JsonObject();
                 var revision = ReadLong(snapshot["state_revision"]?[key]);
-                var fresh = revision is not null && (!sent || revision > dispatchRevision);
+                var recordingRevision = context.Operation.Action == "stop" ? ReadLong(snapshot["state_revision"]?["recording"]) : null;
+                var effectiveRevision = recordingRevision is { } recRev && (revision is null || recRev > revision)
+                    ? recRev : revision;
+                var fresh = effectiveRevision is not null && (!sent || effectiveRevision > dispatchRevision);
                 var sameSession = session is null || ReadLong(snapshot["session_id"]) == session;
                 var observed = new JsonObject
                 {
-                    ["key"] = key, ["value"] = state[key]?.DeepClone(), ["state_revision"] = revision,
+                    ["key"] = key, ["value"] = state[key]?.DeepClone(), ["state_revision"] = effectiveRevision,
                     ["dispatch_revision"] = dispatchRevision, ["time_format"] = snapshot["time_formats"]?[key]?.DeepClone()
                 };
                 if (!sameSession) return new Observation(false, observed, "driver.transport.get", ContextChanged: true);
                 // Live on Cubase 15.0.10: the driver compares time text verbatim, so "1.1.1.0" was sent although the
                 // left locator already read "1. 1. 1.  0", and Cubase reports no change for a time that did not move.
                 // A time target already met before the dispatch is therefore confirmed by the read without a newer callback.
-                var alreadyAtTarget = revision is not null && context.Operation.Action is "position" or "left_locator" or "right_locator"
+                var alreadyAtTarget = effectiveRevision is not null && context.Operation.Action is "position" or "left_locator" or "right_locator"
                     && receipt["before"]?.GetValue<string>() is { } beforeText && receipt["desired"]?.GetValue<string>() is { } desiredText
-                    && PostconditionVerifier.CanonicalTimeText(beforeText) == PostconditionVerifier.CanonicalTimeText(desiredText);
+                    && PostconditionVerifier.CanonicalTimeText(beforeText, format) == PostconditionVerifier.CanonicalTimeText(desiredText, format);
                 var satisfied = (fresh || alreadyAtTarget) && context.Operation.Action switch
                 {
                     "tempo" => PostconditionVerifier.WithinTempo(ReadDouble(state["tempo"]), ReadDouble(receipt["desired"]) ?? double.NaN),
                     "position" or "left_locator" or "right_locator" =>
                         state[key]?.GetValue<string>() is { } text && receipt["desired"]?.GetValue<string>() is { } desired
                         && snapshot["time_formats"]?[key]?.GetValue<string>() == format
-                        && PostconditionVerifier.CanonicalTimeText(text) == PostconditionVerifier.CanonicalTimeText(desired),
+                        && PostconditionVerifier.CanonicalTimeText(text, format) == PostconditionVerifier.CanonicalTimeText(desired, format),
                     "stop" => ReadBool(state["playing"]) == false && ReadBool(state["recording"]) == false,
                     _ => ReadBool(state[key]) is { } value && ReadBool(receipt["desired"]) == value
                 };

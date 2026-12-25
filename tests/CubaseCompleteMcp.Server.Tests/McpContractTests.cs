@@ -104,15 +104,15 @@ public sealed class McpContractTests
     {
         var plugin = Properties(nameof(CubaseTools.Plugin));
         foreach (var name in new[] { "max_nodes", "max_depth", "max_parameters", "include_parameters",
-                     "max_total_parameters", "node_offset", "parameter_offset" })
+                     "max_total_parameters", "node_offset", "parameter_offset", "time_budget_ms" })
             Assert.True(plugin.TryGetProperty(name, out _), $"cubase_plugin schema lacks {name}");
         var direct = Properties(nameof(CubaseTools.Direct));
-        foreach (var name in new[] { "max_total_parameters", "node_offset", "parameter_offset" })
+        foreach (var name in new[] { "max_total_parameters", "node_offset", "parameter_offset", "time_budget_ms" })
             Assert.True(direct.TryGetProperty(name, out _), $"cubase_direct schema lacks {name}");
 
         var (tools, received) = Tools();
         await tools.Plugin("list", target_handle: "target-1", max_nodes: 12, max_depth: 3, max_parameters: 20,
-            include_parameters: true, max_total_parameters: 64, node_offset: 5, parameter_offset: 10);
+            include_parameters: true, max_total_parameters: 64, node_offset: 5, parameter_offset: 10, time_budget_ms: 450);
         var pluginRequest = received.Last();
         Assert.Equal("plugin", pluginRequest.Operation);
         Assert.Equal(12, pluginRequest.Arguments!["max_nodes"]!.GetValue<int>());
@@ -122,14 +122,28 @@ public sealed class McpContractTests
         Assert.Equal(64, pluginRequest.Arguments["max_total_parameters"]!.GetValue<int>());
         Assert.Equal(5, pluginRequest.Arguments["node_offset"]!.GetValue<int>());
         Assert.Equal(10, pluginRequest.Arguments["parameter_offset"]!.GetValue<int>());
+        Assert.Equal(450, pluginRequest.Arguments["time_budget_ms"]!.GetValue<int>());
         Assert.Equal("target-1", pluginRequest.Arguments["target_handle"]!.GetValue<string>());
 
-        await tools.Direct("list", max_total_parameters: 32, node_offset: 7, parameter_offset: 9);
+        await tools.Direct("list", max_total_parameters: 32, node_offset: 7, parameter_offset: 9, time_budget_ms: 300);
         var directRequest = received.Last();
         Assert.Equal("direct", directRequest.Operation);
         Assert.Equal(32, directRequest.Arguments!["max_total_parameters"]!.GetValue<int>());
         Assert.Equal(7, directRequest.Arguments["node_offset"]!.GetValue<int>());
         Assert.Equal(9, directRequest.Arguments["parameter_offset"]!.GetValue<int>());
+        Assert.Equal(300, directRequest.Arguments["time_budget_ms"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task API03_ReadOnlyCommandAndCompareFileGetNoOperationId_AndNonObjectMidiOptionsRejected()
+    {
+        var (tools, received) = Tools();
+        await tools.Command(category: "Transport", name: "Start", action: "can_perform");
+        Assert.Null(received.Last().OperationId);
+        await tools.Midi("compare_file", document_id: "midi_1", path: @"C:\tmp\a.mid");
+        Assert.Null(received.Last().OperationId);
+        using var badOptions = JsonDocument.Parse("\"not-an-object\"");
+        await Assert.ThrowsAsync<ArgumentException>(() => tools.Midi(options: badOptions.RootElement.Clone()));
     }
 
     [Fact]

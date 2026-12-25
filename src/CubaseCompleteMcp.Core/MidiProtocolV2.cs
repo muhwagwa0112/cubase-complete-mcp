@@ -181,12 +181,13 @@ public static class MidiProtocolV2
             throw new InvalidDataException("MIDI frame kind is invalid.");
         }
 
-        var payloadLength = checked((int)BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(24, 4)));
-        var expectedLength = HeaderBytes + payloadLength + CrcBytes;
-        if (raw.Length != expectedLength)
+        var rawPayloadLength = BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(24, 4));
+        var actualPayloadBytes = (uint)(raw.Length - HeaderBytes - CrcBytes);
+        if (rawPayloadLength != actualPayloadBytes)
         {
             throw new InvalidDataException("MIDI frame payload length does not match the frame length.");
         }
+        var payloadLength = (int)rawPayloadLength;
 
         var expectedCrc = BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(raw.Length - CrcBytes));
         var actualCrc = ComputeCrc32(raw.AsSpan(0, raw.Length - CrcBytes));
@@ -289,34 +290,64 @@ public static class MidiProtocolV2
 
 public sealed class MidiFrameReassembler(TimeSpan? timeout = null)
 {
-    private readonly ConcurrentDictionary<FrameKey, PendingFrame> _pending = new();
+    public const int MaximumPendingFrames = 64;
+    private readonly object _gate = new();
+    private readonly Dictionary<FrameKey, PendingFrame> _pending = new();
     private readonly TimeSpan _timeout = timeout ?? TimeSpan.FromSeconds(10);
 
     public MidiFrame? Add(MidiFrame chunk)
     {
-        Prune();
-        if (chunk.ChunkCount == 1)
+        if (chunk.ChunkCount == 0 || chunk.ChunkIndex >= chunk.ChunkCount)
         {
-            return chunk;
+            throw new InvalidDataException("Invalid MIDI chunk coordinates.");
         }
 
-        var key = new FrameKey(chunk.Kind, chunk.SessionId, chunk.RequestId, chunk.Opcode);
-        var pending = _pending.GetOrAdd(key, _ => new PendingFrame(chunk.ChunkCount));
-        lock (pending)
+        if (chunk.Payload.Length > MidiProtocolV2.MaximumLogicalPayloadBytes)
         {
+            throw new InvalidDataException("MIDI frame payload exceeds the configured limit.");
+        }
+
+        lock (_gate)
+        {
+            PruneLocked();
+            if (chunk.ChunkCount == 1)
+            {
+                return chunk;
+            }
+
+            var key = new FrameKey(chunk.Kind, chunk.SessionId, chunk.RequestId, chunk.Opcode);
+            if (!_pending.TryGetValue(key, out var pending))
+            {
+                if (_pending.Count >= MaximumPendingFrames)
+                {
+                    throw new InvalidDataException("Too many concurrent incomplete MIDI frames are pending reassembly.");
+                }
+                pending = new PendingFrame(chunk.ChunkCount);
+                _pending[key] = pending;
+            }
+
             if (pending.ChunkCount != chunk.ChunkCount)
             {
-                _pending.TryRemove(key, out _);
+                _pending.Remove(key);
                 throw new InvalidDataException("MIDI chunk count changed during reassembly.");
             }
 
-            pending.Add(chunk);
+            try
+            {
+                pending.Add(chunk);
+            }
+            catch (InvalidDataException)
+            {
+                _pending.Remove(key);
+                throw;
+            }
+
             if (!pending.IsComplete)
             {
                 return null;
             }
 
-            _pending.TryRemove(key, out _);
+            _pending.Remove(key);
             var payload = pending.Join();
             if (payload.Length > MidiProtocolV2.MaximumLogicalPayloadBytes)
             {
@@ -327,15 +358,21 @@ public sealed class MidiFrameReassembler(TimeSpan? timeout = null)
         }
     }
 
-    private void Prune()
+    private void PruneLocked()
     {
         var threshold = DateTimeOffset.UtcNow - _timeout;
+        List<FrameKey>? expired = null;
         foreach (var item in _pending)
         {
             if (item.Value.CreatedAt < threshold)
             {
-                _pending.TryRemove(item.Key, out _);
+                expired ??= [];
+                expired.Add(item.Key);
             }
+        }
+        if (expired is not null)
+        {
+            foreach (var key in expired) _pending.Remove(key);
         }
     }
 
@@ -344,25 +381,33 @@ public sealed class MidiFrameReassembler(TimeSpan? timeout = null)
     private sealed class PendingFrame(ushort chunkCount)
     {
         private readonly MidiFrame?[] _chunks = new MidiFrame?[chunkCount];
+        private int _receivedCount;
+        private long _totalBytes;
         public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
         public ushort ChunkCount { get; } = chunkCount;
-        public bool IsComplete => _chunks.All(static value => value is not null);
+        public bool IsComplete => _receivedCount == ChunkCount;
 
         public void Add(MidiFrame frame)
         {
             var existing = _chunks[frame.ChunkIndex];
-            if (existing is not null && !existing.Payload.AsSpan().SequenceEqual(frame.Payload))
+            if (existing is not null)
             {
-                throw new InvalidDataException("Duplicate MIDI chunk has different content.");
+                if (!existing.Payload.AsSpan().SequenceEqual(frame.Payload))
+                    throw new InvalidDataException("Duplicate MIDI chunk has different content.");
+                return;
             }
 
+            var nextTotal = _totalBytes + frame.Payload.Length;
+            if (nextTotal > MidiProtocolV2.MaximumLogicalPayloadBytes)
+                throw new InvalidDataException("Reassembled MIDI payload exceeds the configured limit.");
             _chunks[frame.ChunkIndex] = frame;
+            _totalBytes = nextTotal;
+            _receivedCount++;
         }
 
         public byte[] Join()
         {
-            var length = _chunks.Sum(static item => item?.Payload.Length ?? 0);
-            var payload = new byte[length];
+            var payload = new byte[checked((int)_totalBytes)];
             var offset = 0;
             foreach (var item in _chunks)
             {

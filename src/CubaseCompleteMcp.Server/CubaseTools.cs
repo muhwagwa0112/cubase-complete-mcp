@@ -15,7 +15,7 @@ namespace CubaseCompleteMcp.Server;
 [McpServerToolType]
 public sealed class CubaseTools(BrokerClient broker)
 {
-    private const string TargetHelp = " Target a channel with exactly one of target_handle (from cubase_track action=list), bank_index (0-63 MixConsole bank slot, resolved to a handle), or target_scope=\"selected\" (pinned to the track selected at planning time).";
+    private const string TargetHelp = " Target a channel with exactly one of target_handle (from cubase_track action=list), bank_index (0-255 VST Mixer channel slot, resolved to a handle), or target_scope=\"selected\" (pinned to the track selected at planning time).";
     private const string MidiActionValues = "list_documents, create_document, get_document, delete_document, add_track, remove_track, rename_track, create_part, remove_part, add_notes, add_chords, add_drum_pattern, add_cc, add_pitch_bend, add_channel_pressure, add_poly_pressure, add_program_change, add_tempo, add_time_signature, add_key_signature, add_marker, add_lyrics, add_events, quantize, transpose, humanize, replace_range, render_file, export_file, inspect_file, import_file, compare_file, import_to_cubase";
 
     [McpServerTool(Name = "cubase_status", ReadOnly = true, Destructive = false, OpenWorld = false)]
@@ -46,7 +46,7 @@ public sealed class CubaseTools(BrokerClient broker)
             ("time_format", time_format)), confirmation_id, operation_id, cancellationToken);
 
     [McpServerTool(Name = "cubase_track", ReadOnly = false, Destructive = true, OpenWorld = false)]
-    [Description("list: channels of the 64-slot MixConsole bank with target handles (bank_index is a slot, not an identity; channels outside the bank are not listed). get: selected track. create (track_type midi|instrument|audio, name), rename (name), delete/duplicate/freeze/enable (the planned track must be selected; the driver re-checks its identity immediately before the command), next/previous. track_id from protocol 1 is rejected with LEGACY_TARGET_AMBIGUOUS." + TargetHelp)]
+    [Description("list: channels of the VST Mixer bank (up to 256 channels) with target handles (bank_index is a slot, not an identity; channels outside the bank are not listed). get: selected track. create (track_type midi|instrument|audio, name), rename (name), delete/duplicate/freeze/enable (the planned track must be selected; the driver re-checks its identity immediately before the command), next/previous. track_id from protocol 1 is rejected with LEGACY_TARGET_AMBIGUOUS." + TargetHelp)]
     public Task<JsonNode> Track(string action = "list", string? target_handle = null, string? target_scope = null,
         int? bank_index = null, string? name = null, string? track_type = null, string? track_id = null,
         string? operation_id = null, string? confirmation_id = null, CancellationToken cancellationToken = default) =>
@@ -72,13 +72,15 @@ public sealed class CubaseTools(BrokerClient broker)
         double? process_value = null, double? plain_value = null, string? display_value = null, string? plugin_uid = null,
         bool? confirm_replace = null, int? max_nodes = null, int? max_depth = null, int? max_parameters = null,
         bool? include_parameters = null, int? max_total_parameters = null, int? node_offset = null, int? parameter_offset = null,
-        string? operation_id = null, string? confirmation_id = null, CancellationToken cancellationToken = default) =>
+        int? time_budget_ms = null, string? operation_id = null, string? confirmation_id = null,
+        CancellationToken cancellationToken = default) =>
         SendAsync("plugin", Args(("action", action), ("target_handle", target_handle), ("target_scope", target_scope),
             ("bank_index", bank_index), ("root", root), ("object_id", object_id), ("parameter_tag", parameter_tag),
             ("process_value", process_value), ("plain_value", plain_value), ("display_value", display_value),
             ("plugin_uid", plugin_uid), ("confirm_replace", confirm_replace), ("max_nodes", max_nodes), ("max_depth", max_depth),
             ("max_parameters", max_parameters), ("include_parameters", include_parameters), ("max_total_parameters", max_total_parameters),
-            ("node_offset", node_offset), ("parameter_offset", parameter_offset)), confirmation_id, operation_id, cancellationToken);
+            ("node_offset", node_offset), ("parameter_offset", parameter_offset), ("time_budget_ms", time_budget_ms)),
+            confirmation_id, operation_id, cancellationToken);
 
     [McpServerTool(Name = "cubase_direct", ReadOnly = false, Destructive = false, OpenWorld = false)]
     [Description("list/get: bounded snapshot of a DirectAccess root (selected_track, mixer, control_room, focused_quick_controls) or of a target channel's subtree, with per-axis truncation and a per-call parameter/time budget (max_total_parameters, default 256); a reply that stopped early names continuation.node_offset to pass back. object_id alone reads that object's parameters (paged by parameter_offset); target + object_id + parameter_tag is a fresh single-parameter read. set: write one parameter of an object inside the resolved target (object IDs are ephemeral and must belong to that target)." + TargetHelp)]
@@ -86,14 +88,15 @@ public sealed class CubaseTools(BrokerClient broker)
         string? target_scope = null, int? bank_index = null, long? object_id = null, int? parameter_tag = null,
         double? process_value = null, double? plain_value = null, string? display_value = null, int? max_nodes = null,
         int? max_depth = null, int? max_parameters = null, bool? include_parameters = null, int? max_total_parameters = null,
-        int? node_offset = null, int? parameter_offset = null, string? operation_id = null,
+        int? node_offset = null, int? parameter_offset = null, int? time_budget_ms = null, string? operation_id = null,
         CancellationToken cancellationToken = default) =>
         SendAsync("direct", Args(("action", action), ("root", root), ("target_handle", target_handle),
             ("target_scope", target_scope), ("bank_index", bank_index), ("object_id", object_id), ("parameter_tag", parameter_tag),
             ("process_value", process_value), ("plain_value", plain_value), ("display_value", display_value),
             ("max_nodes", max_nodes), ("max_depth", max_depth), ("max_parameters", max_parameters),
             ("include_parameters", include_parameters), ("max_total_parameters", max_total_parameters),
-            ("node_offset", node_offset), ("parameter_offset", parameter_offset)), null, operation_id, cancellationToken);
+            ("node_offset", node_offset), ("parameter_offset", parameter_offset), ("time_budget_ms", time_budget_ms)),
+            null, operation_id, cancellationToken);
 
     [McpServerTool(Name = "cubase_midi", ReadOnly = false, Destructive = true, OpenWorld = false)]
     [Description("Session-scoped MIDI compositions (tracks, parts, notes, chords, drums, CC, pitch bend, pressure, program/tempo/signature/text events, transforms, SMF import/export). Use the top-level fields for action, document_id, track_id, part_id, name, path, stop_transport, accept_import_options, operation_id, confirmation_id and options. Put action-specific fields (for example events, overwrite, grid_ticks, strength, semitones, start_tick, end_tick, ppq and tempo_bpm) in the options JSON object; they are not separate top-level tool arguments. A common field may also be supplied in options, but a non-null top-level value overrides the same-named options field. action may be top-level or options.action; when both are present the top-level action wins. compare_file is only an advisory local comparison of the current stored document against a caller-supplied MIDI path (exact rational timing and modeled events per track; host_verified=false, causal_evidence=false). It does not prove that Cubase imported or exported that file and never returns content_roundtrip_verified. import_to_cubase imports new tracks named '<name> [CBMCP-xxxxxxxx]' so pre-existing tracks can never be mistaken for the result; the best level observable through MIDI Remote is targets_observed, reported Unverified with IMPORT_CAUSALITY_UNPROVEN. stop_transport=true is required (with confirmation) when Cubase is playing or recording.")]
@@ -187,9 +190,19 @@ public sealed class CubaseTools(BrokerClient broker)
 
     private static JsonObject Merge(JsonElement? options, params (string Name, object? Value)[] fields)
     {
-        var result = options is { ValueKind: JsonValueKind.Object }
-            ? JsonNode.Parse(options.Value.GetRawText())!.AsObject()
-            : new JsonObject();
+        JsonObject result;
+        if (options is null || options.Value.ValueKind == JsonValueKind.Null)
+        {
+            result = new JsonObject();
+        }
+        else if (options.Value.ValueKind == JsonValueKind.Object)
+        {
+            result = JsonNode.Parse(options.Value.GetRawText())!.AsObject();
+        }
+        else
+        {
+            throw new ArgumentException("options must be a JSON object.");
+        }
         foreach (var pair in Args(fields).ToArray())
             result[pair.Key] = pair.Value?.DeepClone();
         return result;

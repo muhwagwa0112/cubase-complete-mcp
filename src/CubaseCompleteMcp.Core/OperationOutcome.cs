@@ -77,7 +77,7 @@ public static class OperationReplayPolicy
     private static readonly HashSet<string> ReadActions = new(StringComparer.Ordinal)
     {
         "get", "list", "inspect", "status", "catalog", "can_perform", "list_documents", "get_document",
-        "inspect_file", "operation_status", "resume_plan", "inspect_slot"
+        "inspect_file", "compare_file", "operation_status", "resume_plan", "inspect_slot"
     };
 
     /// <summary>
@@ -90,14 +90,21 @@ public static class OperationReplayPolicy
         if (StatelessDiagnosticReads.Contains(operation) || operation == "ui.inspect") return true;
         if (operation is "batch") return request.Arguments?["resume_operation_id"] is not null
             && request.Arguments?["operations"] is null;
-        if (operation is "ui.invoke" or "command") return false;
-        var action = request.Arguments?["action"]?.GetValue<string>()?.Trim().ToLowerInvariant();
-        if (action is null) return operation is "project" or "transport" or "mixer" or "track" or "plugin" or "direct" or "midi.compose";
-        return ReadActions.Contains(action);
+        if (operation == "ui.invoke") return false;
+        if (request.Arguments is not null && request.Arguments.TryGetPropertyValue("action", out var actionNode) && actionNode is not null)
+        {
+            var action = TryGetString(actionNode)?.Trim().ToLowerInvariant();
+            if (action is null) return false;
+            return ReadActions.Contains(action);
+        }
+        return operation is "command" or "project" or "transport" or "mixer" or "track" or "plugin" or "direct" or "midi.compose";
     }
 
     private static bool HasSessionScopedArgument(BrokerRequest request) =>
         request.Arguments is not null && (request.Arguments.ContainsKey("operation_id")
-            || (request.Arguments["action"]?.GetValue<string>() is { } action
+            || (TryGetString(request.Arguments["action"]) is { } action
                 && !action.Equals("status", StringComparison.OrdinalIgnoreCase)));
+
+    private static string? TryGetString(System.Text.Json.Nodes.JsonNode? node) =>
+        node is System.Text.Json.Nodes.JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 }

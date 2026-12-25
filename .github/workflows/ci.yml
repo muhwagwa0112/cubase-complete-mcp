@@ -54,6 +54,7 @@ jobs:
             $counters = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).TestRun.ResultSummary.Counters
             if ([int]$counters.total -eq 0) { Write-Error "Zero tests: $($file.Name)"; exit 1 }
             if ([int]$counters.notExecuted -gt 0 -or [int]$counters.executed -ne [int]$counters.total) { Write-Error "Skipped tests: $($file.Name)"; exit 1 }
+            if ([int]$counters.failed -gt 0 -or [int]$counters.passed -ne [int]$counters.total) { Write-Error "Failed tests: $($file.Name)"; exit 1 }
           }
       - name: Publish and validate release payload
         shell: pwsh

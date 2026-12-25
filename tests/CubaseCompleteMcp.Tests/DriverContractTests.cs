@@ -52,8 +52,12 @@ public static class NodeHarnessRunner
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            await process.WaitForExitAsync(CancellationToken.None);
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            using var exitWait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await process.WaitForExitAsync(exitWait.Token); }
+            catch (OperationCanceledException) { }
+            try { await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(1)); }
+            catch { }
             return new NodeRunResult(null, string.Empty, string.Empty, true, clock.Elapsed);
         }
     }
